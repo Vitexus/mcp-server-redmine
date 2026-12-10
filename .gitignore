@@ -45,3 +45,16 @@ logs/
 
 # Release-notes drafts (scripts/release.py --dry-run)
 release_notes_v*.md
+
+.pybuild/
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/mcp-server-redmine.debhelper.log
+debian/mcp-server-redmine.postinst.debhelper
+debian/mcp-server-redmine.prerm.debhelper
+debian/mcp-server-redmine.substvars
+debian/mcp-server-redmine/
+debian/mcprack-mcp-server-redmine.debhelper.log
+debian/mcprack-mcp-server-redmine.substvars
+debian/mcprack-mcp-server-redmine/

@@ -1,3 +1,4 @@
 # Python files are installed by pybuild
 debian/redmine-mcp-server.metainfo.xml usr/share/metainfo/
 debian/redmine-mcp-server.svg usr/share/icons/hicolor/scalable/apps/
+server.json usr/share/mcp-server-redmine/

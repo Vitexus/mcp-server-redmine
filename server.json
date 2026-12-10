@@ -88,6 +88,148 @@
           "format": "number",
           "default": "60",
           "name": "ATTACHMENT_EXPIRES_MINUTES"
+        },
+        {
+          "name": "REDMINE_MCP_READ_ONLY",
+          "description": "Block write tools (issues, wiki, time entries); set false to allow writes",
+          "format": "string",
+          "default": "true",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "REDMINE_MCP_TRANSPORT",
+          "description": "MCP transport",
+          "format": "string",
+          "default": "stdio",
+          "choices": [
+            "stdio",
+            "http",
+            "streamable-http"
+          ]
+        },
+        {
+          "name": "REDMINE_SSL_VERIFY",
+          "description": "Verify the Redmine TLS certificate",
+          "format": "string",
+          "default": "true",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "REDMINE_SSL_CERT",
+          "description": "Path to a custom CA bundle for Redmine TLS verification",
+          "format": "filepath"
+        },
+        {
+          "name": "REDMINE_SSL_CLIENT_CERT",
+          "description": "Path to a client certificate for mutual TLS",
+          "format": "filepath"
+        },
+        {
+          "name": "REDMINE_TIMEOUT",
+          "description": "Redmine API request timeout in seconds",
+          "format": "number",
+          "default": "30"
+        },
+        {
+          "name": "REDMINE_MCP_ALLOW_TOOLS",
+          "description": "Comma-separated allow-list of tool names (empty = all)",
+          "format": "string"
+        },
+        {
+          "name": "REDMINE_MCP_EXPOSE_ADMIN_TOOLS",
+          "description": "Expose administrative tools",
+          "format": "string",
+          "default": "false",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "REDMINE_AGILE_ENABLED",
+          "description": "Enable Agile plugin tools",
+          "format": "string",
+          "default": "false",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "REDMINE_CHECKLISTS_ENABLED",
+          "description": "Enable Checklists plugin tools",
+          "format": "string",
+          "default": "false",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "REDMINE_CRM_ENABLED",
+          "description": "Enable Crm plugin tools",
+          "format": "string",
+          "default": "false",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "REDMINE_DEALS_ENABLED",
+          "description": "Enable Deals plugin tools",
+          "format": "string",
+          "default": "false",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "REDMINE_DMSF_ENABLED",
+          "description": "Enable Dmsf plugin tools",
+          "format": "string",
+          "default": "false",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "REDMINE_HELPDESK_ENABLED",
+          "description": "Enable Helpdesk plugin tools",
+          "format": "string",
+          "default": "false",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "REDMINE_PRODUCTS_ENABLED",
+          "description": "Enable Products plugin tools",
+          "format": "string",
+          "default": "false",
+          "choices": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "REDMINE_TAGS_ENABLED",
+          "description": "Enable Tags plugin tools",
+          "format": "string",
+          "default": "false",
+          "choices": [
+            "true",
+            "false"
+          ]
         }
       ]
     }

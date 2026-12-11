@@ -1,15 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
 <component type="web-application">
-  <id>org.example.WebApp</id>
+  <id>io.github.jztan.redmine-web-client</id>
+  <name>Redmine Web Client</name>
+  <summary>Web interface for Redmine MCP Server</summary>
+  <description>
+    <p>A web client that provides a user-friendly interface to the Redmine MCP Server,
+    enabling easy access to Redmine project management features through a modern web application.</p>
+    <p>Integrates seamlessly with the MCP server and provides authentication,
+    issue tracking, and project management capabilities.</p>
+  </description>
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
-  <name>Web App with Image 1</name>
-  <summary>Web application using Image 1 as stock icon</summary>
-  <description>
-    <p>A web application that utilizes Image 1 as its stock icon</p>
-  </description>
-  <launchable type="url">https://example.org/app</launchable>
-  <icon type="stock">Image 1</icon>
+  <icon type="stock">web-browser</icon>
+  <url type="homepage">https://github.com/jztan/redmine-web-client</url>
+  <developer>
+    <id>io.github.jztan</id>
+    <name>Kevin Tan</name>
+  </developer>
+  <launchable type="url">https://example.org/redmine-web-client</launchable>
   <categories>
     <category>WebApplication</category>
+    <category>Office</category>
   </categories>
 </component>

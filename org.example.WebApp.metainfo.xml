@@ -1,0 +1,15 @@
+<component type="web-application">
+  <id>org.example.WebApp</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Web App with Image 1</name>
+  <summary>Web application using Image 1 as stock icon</summary>
+  <description>
+    <p>A web application that utilizes Image 1 as its stock icon</p>
+  </description>
+  <launchable type="url">https://example.org/app</launchable>
+  <icon type="stock">Image 1</icon>
+  <categories>
+    <category>WebApplication</category>
+  </categories>
+</component>

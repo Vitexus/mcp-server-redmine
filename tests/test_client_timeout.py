@@ -56,12 +56,12 @@ class TestGetRedmineTimeout:
 class TestTimeoutSyncEngine:
     def test_injects_timeout_kwarg(self, monkeypatch):
         monkeypatch.delenv("REDMINE_TIMEOUT", raising=False)
-        kwargs = TimeoutSyncEngine.construct_request_kwargs("get", {}, {}, None)
+        kwargs = TimeoutSyncEngine().construct_request_kwargs("get", {}, {}, None)
         assert kwargs["timeout"] == (10.0, 30.0)
 
     def test_keeps_base_kwargs(self, monkeypatch):
         monkeypatch.delenv("REDMINE_TIMEOUT", raising=False)
-        kwargs = TimeoutSyncEngine.construct_request_kwargs(
+        kwargs = TimeoutSyncEngine().construct_request_kwargs(
             "get", {"X-Test": "1"}, {"limit": 5}, None
         )
         assert kwargs["headers"] == {"X-Test": "1"}
@@ -69,19 +69,34 @@ class TestTimeoutSyncEngine:
 
     def test_omits_timeout_when_disabled(self, monkeypatch):
         monkeypatch.setenv("REDMINE_TIMEOUT", "0")
-        kwargs = TimeoutSyncEngine.construct_request_kwargs("get", {}, {}, None)
+        kwargs = TimeoutSyncEngine().construct_request_kwargs("get", {}, {}, None)
         assert "timeout" not in kwargs
 
     def test_read_at_request_time_not_build_time(self, monkeypatch):
         """The cached legacy client must see an env change without a rebuild."""
         monkeypatch.setenv("REDMINE_TIMEOUT", "7")
-        assert TimeoutSyncEngine.construct_request_kwargs("get", {}, {}, None)[
+        assert TimeoutSyncEngine().construct_request_kwargs("get", {}, {}, None)[
             "timeout"
         ] == (7.0, 7.0)
         monkeypatch.setenv("REDMINE_TIMEOUT", "99")
-        assert TimeoutSyncEngine.construct_request_kwargs("get", {}, {}, None)[
+        assert TimeoutSyncEngine().construct_request_kwargs("get", {}, {}, None)[
             "timeout"
         ] == (10.0, 99.0)
+
+    def test_keeps_api_key_auth(self, monkeypatch):
+        """Regression: the override must not break the base class's call.
+
+        The API key sits in the per-request headers (Debian build) or on the
+        session (PyPI build), depending on the python-redmine variant.
+        """
+        monkeypatch.delenv("REDMINE_TIMEOUT", raising=False)
+        engine = TimeoutSyncEngine(key="secret")
+
+        kwargs = engine.construct_request_kwargs("post", {}, {}, {"a": 1})
+
+        headers = {**engine.session.headers, **kwargs["headers"]}
+        assert headers["X-Redmine-API-Key"] == "secret"
+        assert kwargs["timeout"] == (10.0, 30.0)
 
 
 class TestEveryBuildPathIsTimed:

@@ -1,3 +1,15 @@
+mcp-server-redmine (2.26.0-1) unstable; urgency=medium
+
+  * New upstream release 2.26.0 (RedmineUP Invoices and Finance tools,
+    REDMINE_USER_AGENT, tags filter, trusted-header authentication,
+    security fixes). Read-only mode stays the default.
+  * Fix "construct_request_kwargs() missing 1 required positional argument:
+    'data'" which broke every Redmine call with the patched Debian
+    python3-redmine.
+  * Require python3-fastmcp >= 4.2.6.
+
+ -- Vítězslav Dvořák <info@vitexsoftware.cz>  Mon, 14 Dec 2026 13:39:56 +0100
+
 mcp-server-redmine (2.18.1-3) unstable; urgency=medium
 
   * Install server.json to /usr/share/mcp-server-redmine/ so mcprack can

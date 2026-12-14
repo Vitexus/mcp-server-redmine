@@ -214,11 +214,15 @@ class TimeoutSyncEngine(SyncEngine):
 
     The timeout is read per request, not captured at construction, so the
     cached legacy client picks up an env change without being rebuilt.
+
+    ``construct_request_kwargs`` is a staticmethod in PyPI python-redmine but
+    an instance method in Debian's patched build (it merges the connection
+    headers from ``self.requests``). Overriding it as an instance method and
+    delegating through ``super()`` works with both.
     """
 
-    @staticmethod
-    def construct_request_kwargs(method, headers, params, data):
-        kwargs = SyncEngine.construct_request_kwargs(method, headers, params, data)
+    def construct_request_kwargs(self, method, headers, params, data):
+        kwargs = super().construct_request_kwargs(method, headers, params, data)
         timeout = get_redmine_timeout()
         if timeout is not None:
             kwargs.setdefault("timeout", timeout)

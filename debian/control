@@ -23,7 +23,7 @@ Depends:
  python3 (>= 3.10),
  python3-dotenv,
  python3-httpx,
- python3-fastmcp (>= 4.1.4),
+ python3-fastmcp (>= 4.2.6),
  python3-pydantic (>= 2.12),
  python3-redmine,
  python3-uvicorn (>= 0.24),

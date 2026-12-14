@@ -1,2 +1,3 @@
 python-redmine python3-redmine
 fastmcp python3-fastmcp
+cryptography python3-cryptography

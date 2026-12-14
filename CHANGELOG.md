@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [2.26.1] - 2026-12-14
 ### Added
 - RedmineUP Invoices and Finance support, each behind its own flag.
   `REDMINE_INVOICES_ENABLED` lists `manage_invoice` (list, get, create, update,
@@ -21,6 +23,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   permissions. They need Invoices 4.4.2 (with CRM 4.5.0) and Finance 2.2.0
   (with CRM 4.4.8) and cannot share a Redmine with `additionals`
   ([#498](https://github.com/jztan/redmine-mcp-server/issues/498)).
+
+### Changed
+- Fork: `REDMINE_MCP_READ_ONLY` defaults to `true`. Set it to `false` to allow
+  writes.
+- Debian package requires `python3-fastmcp` 4.2.6 or newer and accepts the
+  distribution's `python3-cryptography`, which is older than the floor declared
+  in `pyproject.toml`.
+
+### Fixed
+- Every Redmine call failed with `construct_request_kwargs() missing 1 required
+  positional argument: 'data'` when run against the Debian `python3-redmine`
+  package, whose engine method is an instance method rather than a static one.
+- Debian build no longer fails on the `Python :: 3.15` classifier.
 
 ### Contributors
 - @sandrrero, requested Invoices and Finance support

@@ -281,7 +281,7 @@ When deploying with Docker, follow these additional practices:
 
 ### Read-Only Mode
 
-Block all write operations by setting the `REDMINE_MCP_READ_ONLY` environment variable:
+All write operations are blocked unless `REDMINE_MCP_READ_ONLY` is `false`. This fork defaults it to `true`:
 
 ```bash
 # In .env file

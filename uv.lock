@@ -1561,7 +1561,7 @@ wheels = [
 
 [[package]]
 name = "redmine-mcp-server"
-version = "2.26.0"
+version = "2.26.1"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

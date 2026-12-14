@@ -920,10 +920,10 @@ docker logs -f <container-id>
 
 #### "This server is in read-only mode"
 
-**Cause:** The `REDMINE_MCP_READ_ONLY` environment variable is set to `true`, blocking all write operations
+**Cause:** Read-only mode blocks all write operations. It is on by default in this fork, so it applies whenever `REDMINE_MCP_READ_ONLY` is unset or `true`
 
 **Solution:**
-1. If you need write access, set the variable to `false` or remove it:
+1. If you need write access, set the variable to `false`:
    ```bash
    # In .env file
    REDMINE_MCP_READ_ONLY=false

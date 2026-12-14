@@ -505,16 +505,22 @@ async def list_project_issue_custom_fields(
     ``trackers`` come back ``null``, meaning "not readable on this token" --
     ``null`` is not ``false`` and not an empty list. In particular
     ``is_required: null`` does not mean a field is optional, so a create or
-    update can still reject on a field listed here. Use the ids with
-    ``extra_fields={"custom_fields": [{"id": N, "value": ...}]}``, or pass the
-    field by name in ``fields``.
+    update can still reject on a field listed here. To set a field, key it in
+    ``fields`` by name or as ``cf_<id>`` with an id from here, or pass
+    ``extra_fields={"custom_fields": [{"id": N, "value": ...}]}``.
 
     Args:
         project_id: Project identifier (ID number or string identifier).
-        tracker_id: Optional tracker ID to filter custom fields by
-            applicability. Usable only when the response describes every
-            field's tracker bindings, which a stock Redmine does not send; it
-            returns an error rather than an unfiltered list when it cannot.
+        tracker_id: Leave this out. Redmine's project endpoint sends each
+            field's id and name only, even to an administrator, so unless a
+            plugin adds ``trackers`` to every field there is nothing to
+            filter on and the call answers
+            ``code: "TRACKER_BINDINGS_UNREADABLE"`` rather than an unfiltered
+            list. To see which of the project's fields a tracker carries,
+            read one of its issues in this project with ``get_redmine_issue``
+            (``list_redmine_issues`` with ``tracker_id`` finds one): its
+            ``custom_fields`` are those fields, less any the caller may not
+            see.
 
     Returns:
         A list of dicts with ``id``, ``name``, ``field_format``,
@@ -555,14 +561,15 @@ async def list_project_issue_custom_fields(
     1. **Name-keyed shortcut (preferred):** pass the rejected field by
        name directly, e.g.
        ``fields={"Department": "Engineering"}``, on either
-       ``create_redmine_issue`` or ``update_redmine_issue``. Both tools
-       resolve the name to a ``custom_fields`` id; ambiguous names
-       raise.
+       ``create_redmine_issue`` or ``update_redmine_issue``, or by id as
+       ``fields={"cf_N": "Engineering"}`` with ``N`` from this tool. Both
+       tools resolve either to a ``custom_fields`` id; ambiguous names
+       raise, and the ``cf_N`` form still reaches such a field.
     2. **Explicit id form:** pass
        ``extra_fields={"custom_fields": [{"id": N, "value": "..."}]}``
        using the numeric ID from this tool. Works on either path; use
-       when the name lookup is ambiguous or the value type is awkward
-       (multi-value fields, complex serializations).
+       when the value type is awkward (multi-value fields, complex
+       serializations).
     3. **Autofill:** set
        ``REDMINE_AUTOFILL_REQUIRED_CUSTOM_FIELDS=true`` to have the
        server retry once with values from each field's ``default_value``
@@ -633,10 +640,14 @@ async def list_project_issue_custom_fields(
                         "code": "TRACKER_BINDINGS_UNREADABLE",
                         "hint": (
                             "Omit tracker_id to list every issue custom field "
-                            "enabled for the project. On a stock Redmine this "
-                            "is expected: include=issue_custom_fields renders "
-                            "id and name only, and bindings appear solely on "
-                            "GET /custom_fields.json, which is admin-only."
+                            "enabled for the project. To see which of them a "
+                            "tracker carries, read one of its issues in this "
+                            "project with get_redmine_issue (list_redmine_issues "
+                            "with tracker_id finds one) and use its "
+                            "custom_fields. Retrying as another caller does not "
+                            "help: Redmine sends tracker bindings only on "
+                            "GET /custom_fields.json, which is admin-only and "
+                            "which this tool does not read."
                         ),
                     }
 
@@ -829,7 +840,7 @@ def _delete_redmine_version_action(
     {
         "create": ActionMode.WRITE,
         "update": ActionMode.WRITE,
-        "delete": ActionMode.WRITE,
+        "delete": ActionMode.DELETE,
     }
 )
 async def manage_redmine_version(

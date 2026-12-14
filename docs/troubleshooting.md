@@ -350,6 +350,16 @@ A 403, 5xx, timeout, or connection error during the check never produces this me
    - API key authentication is recommended over username/password
    - More secure and doesn't require password storage
 
+### OAuth: Most Tools Missing, Only `view_project`, `search_project`, `view_members` Granted
+
+**Symptoms:**
+- In the `oauth` or `oauth-proxy` mode, the client lists only a handful of tools (no issue tools)
+- `get_mcp_server_info` returns a `scope_hint`, or an `INSUFFICIENT_SCOPE` error lists only scopes from those three as granted
+
+**Cause:** the client requested no scopes, so Redmine granted its default scopes (its public permissions).
+
+**Solution:** configure the client to request the scopes this server lists in `scopes_supported` (from `/.well-known/oauth-protected-resource`), then disconnect and sign in again. In `oauth-proxy` mode the Redmine OAuth application must allow every scope the client requests.
+
 ### Permission Denied Errors
 
 **Symptoms:**
@@ -430,11 +440,11 @@ A 403, 5xx, timeout, or connection error during the check never produces this me
 
 1. **Check Python Version**
    ```bash
-   python --version  # Should be 3.10 or higher
+   python --version  # Should be 3.11 or higher
    ```
 
 2. **Install Correct Python Version**
-   - Python 3.10+ required for local installation
+   - Python 3.11+ required for local installation
    - Use Docker deployment if Python upgrade not possible
 
 ---
@@ -548,7 +558,34 @@ REDMINE_PUBLIC_URL=https://example.com/redmine
 
 **Alternative:** if you can't configure a public URL, call `get_redmine_attachment(attachment_id=N)` instead. That tool downloads the bytes server-side and returns either an HTTP URL on the MCP server's own proxy (HTTP mode) or a local file path (stdio mode) — both reachable from your client regardless of Redmine's hostname configuration.
 
-### Agile Fields Missing from Issue Results
+### Lists Render as Headings, or Raw Markup Shows in Notes
+
+**Symptoms:**
+- A numbered list the model wrote (`# First item`) renders as large headings
+- Raw `**bold**`, `1.` or `@code@` shows up in a note or description
+
+**Cause:** Redmine renders text with one global Text formatting setting (Textile, Markdown, CommonMark or none), and the model wrote a different syntax. The server tells the model which syntax to use in the descriptions of the text-writing tools, but only once it knows the setting.
+
+**Solutions:**
+
+1. **Check what the server knows**
+   - Call `get_mcp_server_info` and read `text_formatting` and `text_formatting_source`
+   - `unknown` means the model was told to write plain text
+
+2. **Pin the setting** (Administration → Settings → General → Text formatting in Redmine)
+   ```bash
+   # In .env file
+   REDMINE_TEXT_FORMATTING=markdown   # or textile, common_mark, none
+   ```
+
+3. **Why auto-detection can come back `unknown`**
+   - Detection loads one issue's HTML page and reads the formatter from the edit toolbar, so the account must be able to edit or add notes to at least one visible issue
+   - The REST API must be enabled (it is also what lets the API key, Basic auth or OAuth token load the HTML page)
+   - Under OAuth, a token without the `add_issue_notes` scope may get a page with no edit form
+   - In `trusted-header` mode detection does not run: it would call Redmine with the administrator key and no user switch. Set `REDMINE_TEXT_FORMATTING` explicitly
+   - A failure is retried for the same user after 10 minutes, but a connected client keeps the tool descriptions it already listed until it lists tools again
+   - Confirmed against the official Redmine 4.2, 5.1, 6.1 and 7.0 images: an `X-Redmine-API-Key` header (`legacy`, `legacy-per-user`, `api-key-login`) and Basic auth both load the issue page and detect Textile, Markdown and CommonMark correctly; with `none` Redmine shows no toolbar, so set `REDMINE_TEXT_FORMATTING=none` explicitly. OAuth Bearer tokens (`oauth`, `oauth-proxy`, Redmine 6.1+) go through the same Redmine auth path but were not tested end to end
+
 
 **Symptoms:**
 - `story_points`, `agile_sprint_id`, `agile_position` not present in `get_redmine_issue` response even though `REDMINE_AGILE_ENABLED=true`
@@ -935,7 +972,7 @@ Native OAuth authentication validates Bearer tokens via Doorkeeper's `/oauth/int
 
 1. **Introspection env vars not set.** The server fails fast at startup if `REDMINE_INTROSPECT_CLIENT_ID` or `REDMINE_INTROSPECT_CLIENT_SECRET` is missing in OAuth mode — re-check startup logs.
 2. **Introspection client not authorized.** Per RFC 7662 §2.1, a client may introspect tokens only when it is either the token's issuer, holds the `introspection` scope, or matches an `allow_token_introspection` block. Stock Redmine ships with `allow_token_introspection false`. See `docs/oauth-setup.md` Step 2b for the in-place edit of `30-redmine.rb` that grants introspection rights to confidential clients.
-3. **Doorkeeper introspection disabled in Redmine's default config.** Redmine ships `allow_token_introspection false`, which makes the `/oauth/introspect` route return 404. Verify with the curl test in `docs/oauth-setup.md` Step 2c.
+3. **Doorkeeper introspection disabled in Redmine's default config.** Redmine ships `allow_token_introspection false`, which makes the `/oauth/introspect` route return 404. Verify with the curl test in `docs/oauth-setup.md` Step 2d.
 4. **A standalone `Doorkeeper.configure` initializer silently wiped Redmine's config.** Symptom: Administration → Applications also returns 403 with the log line *"Access to admin panel is forbidden due to Doorkeeper.configure.admin_authenticator being unconfigured"*. Fix: remove any standalone `Doorkeeper.configure` block from `config/initializers/`; apply the introspection change in-place in `30-redmine.rb` instead. See `docs/oauth-setup.md` Step 2b for the why (Doorkeeper's `configure` rebuilds the entire config wholesale).
 5. **Token expired.** Check the bearer's `exp` against current time; mint a fresh one if needed.
 
@@ -1053,3 +1090,68 @@ Setup, security model and session rules are in the [api-key-login guide](api-key
 **Cause:** each token refresh checks the user's key with Redmine, and a 401 ends the session. A gateway or single-sign-on proxy in front of Redmine that answers 401 for its own reasons makes every check fail, so every session ends within an hour. A 403 or an unreachable Redmine does not end sessions.
 
 **Solution:** make sure `REDMINE_URL` reaches Redmine's API directly, or that the proxy passes `X-Redmine-API-Key` requests through.
+
+## trusted-header
+
+Setup and security requirements are in the [trusted-header guide](trusted-header-auth.md). The entries below cover what operators and users run into.
+
+### The server refuses to start
+
+**Symptoms:** startup fails with one of:
+- `REDMINE_AUTH_MODE=trusted-header requires REDMINE_TRUSTED_HEADER_TRUST_PROXY=true. ...`
+- `REDMINE_TRUSTED_HEADER_MATCH must be 'login' or 'mail', ...`
+- `REDMINE_AUTH_MODE=trusted-header requires REDMINE_URL.` or `... requires REDMINE_API_KEY, ...`
+- `Missing required secret env var: REDMINE_TRUSTED_HEADER_SECRET ...`, or `... requires REDMINE_TRUSTED_HEADER_SECRET to be at least 32 characters.` or `... to contain only printable ASCII characters without spaces.`
+- `... requires REDMINE_API_KEY to belong to a Redmine administrator, and Redmine did not confirm that it does. ...`
+- `... Redmine did not return the id of the account that owns REDMINE_API_KEY. ...`
+- `... could not reach Redmine to check REDMINE_API_KEY (...)`
+
+**Solutions:** set the missing variable, generate the secret with `openssl rand -hex 32`, use the API key of a Redmine administrator, and make sure the server can reach `REDMINE_URL` when it starts. The server does not start while Redmine is down; with a container restart policy, it comes up once Redmine answers.
+
+### Every request gets "401 Unauthorized"
+
+**Cause:** the request has no `X-Trusted-Proxy-Secret` header, has it twice, or its value does not match `REDMINE_TRUSTED_HEADER_SECRET`. Only `GET` and `HEAD` on `/health` need no secret.
+
+**Solution:** make the proxy send the secret on every route it forwards, `/files/` and `/uploads/` included, replacing any value a client sent.
+
+### Every tool call fails with "missing X-Forwarded-User request header"
+
+**Cause:** the request did not come through the proxy, or the proxy names the user in a different header.
+
+**Solution:** set `REDMINE_TRUSTED_HEADER_NAME` to the header your proxy sets, and make sure clients reach the server only through the proxy.
+
+### "no active Redmine user has the login ..." or "... the email ..."
+
+**Cause:** no active user has that login, or, in `mail` mode, that address as their primary email. Additional email addresses do not count, and locked users are not matched. A proxy that sends email addresses in `login` mode makes every user unknown.
+
+**Solution:** check the user under Administration → Users in Redmine: the login, the primary email, and that the account is not locked. Set `REDMINE_TRUSTED_HEADER_MATCH=mail` if the header carries email addresses.
+
+### "refusing to run request as administrator ..."
+
+**Cause:** the user is a Redmine administrator and `REDMINE_TRUSTED_HEADER_ALLOW_ADMIN` is off, the default, so that a forged header cannot take over Redmine.
+
+**Solution:** let administrators use a non-administrator account through the server, or set `REDMINE_TRUSTED_HEADER_ALLOW_ADMIN=true` to let them work with full rights.
+
+### "refusing to run request as the account that owns REDMINE_API_KEY"
+
+**Cause:** the header names the account behind `REDMINE_API_KEY`. The server never runs a request as that account, whatever `REDMINE_TRUSTED_HEADER_ALLOW_ADMIN` says.
+
+**Solution:** use a dedicated administrator account for the key, not a person's own.
+
+### "the user lookup exceeded maximum page limit ..."
+
+**Cause:** more than 1,000 active users match the header value. Redmine's user filter also matches parts of logins, names and email addresses, so a very short login can match many users.
+
+**Solution:** use logins long enough to be distinctive, or `REDMINE_TRUSTED_HEADER_MATCH=mail`.
+
+### "that login does not exist in Redmine or the account is not active"
+
+**Cause:** Redmine refused to switch to the user the lookup found (HTTP 412). The lookup only finds active users, so the account was deleted or locked between the lookup and the call.
+
+**Solution:** try again; if the account was locked on purpose, this is the expected result.
+
+### Tools fail with "Redmine refused the user lookup. ..."
+
+**Cause:** Redmine answered the user lookup with 401 or 403: the key was revoked, or the account behind `REDMINE_API_KEY` lost its administrator role while the server was running. Listing users needs an administrator, so the server refuses every request.
+
+**Solution:** make the account an administrator again, or configure the key of another administrator and restart the server.

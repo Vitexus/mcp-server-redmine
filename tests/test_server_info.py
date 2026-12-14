@@ -66,6 +66,9 @@ async def test_reflects_plugin_flags(monkeypatch):
         "agile",
         "checklists",
         "products",
+        "orders",
+        "invoices",
+        "finance",
         "crm",
         "deals",
         "dmsf",
@@ -103,6 +106,19 @@ async def test_reflects_read_only_mode(monkeypatch):
     async with Client(_server.mcp) as client:
         result = await client.call_tool("get_mcp_server_info", {})
     assert result.data["read_only_mode"] is False
+
+
+@pytest.mark.asyncio
+async def test_reflects_delete_disabled(monkeypatch):
+    monkeypatch.setenv("REDMINE_MCP_DISABLE_DELETE", "true")
+    async with Client(_server.mcp) as client:
+        result = await client.call_tool("get_mcp_server_info", {})
+    assert result.data["delete_disabled"] is True
+
+    monkeypatch.setenv("REDMINE_MCP_DISABLE_DELETE", "false")
+    async with Client(_server.mcp) as client:
+        result = await client.call_tool("get_mcp_server_info", {})
+    assert result.data["delete_disabled"] is False
 
 
 @pytest.mark.asyncio
@@ -153,9 +169,12 @@ async def test_does_not_leak_credentials_or_hostnames(monkeypatch):
     assert set(result.data.keys()) == {
         "server_version",
         "read_only_mode",
+        "delete_disabled",
         "auth_mode",
         "current_user",
         "plugin_flags",
+        "text_formatting",
+        "text_formatting_source",
     }
 
 
@@ -207,3 +226,157 @@ def test_package_version_is_importable():
 
     assert isinstance(__version__, str)
     assert __version__  # not empty
+
+
+@pytest.mark.asyncio
+async def test_reports_text_formatting_from_env(monkeypatch):
+    """#440: the caller can see which markup the server told it to use."""
+    monkeypatch.setenv("REDMINE_TEXT_FORMATTING", "common_mark")
+    async with Client(_server.mcp) as client:
+        result = await client.call_tool("get_mcp_server_info", {})
+    assert result.data["text_formatting"] == "common_mark"
+    assert result.data["text_formatting_source"] == "env"
+
+
+@pytest.mark.asyncio
+async def test_reports_unknown_when_undetected():
+    async with Client(_server.mcp) as client:
+        result = await client.call_tool("get_mcp_server_info", {})
+    assert result.data["text_formatting"] == "unknown"
+    assert result.data["text_formatting_source"] == "unknown"
+
+
+def _user(**fields):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(**fields)
+
+
+@pytest.mark.asyncio
+async def test_current_user_comes_from_the_per_request_client():
+    """The lookup goes through the client the tool calls use, so it names
+    whoever those calls run as, not the account behind REDMINE_API_KEY."""
+    from unittest.mock import MagicMock, patch
+
+    from redmine_mcp_server import _client
+    from redmine_mcp_server.tools import meta
+
+    client = MagicMock()
+    client.user.get.return_value = _user(
+        id=108, login="alice", firstname="Alice", lastname="Example"
+    )
+    with (
+        patch.object(_client, "REDMINE_API_KEY", "server-key"),
+        patch.object(_client, "_get_redmine_client", return_value=client),
+    ):
+        info = await meta._fetch_current_user_info()
+
+    client.user.get.assert_called_once_with("current")
+    assert info == {"id": 108, "login": "alice", "name": "Alice Example"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, token, expected",
+    [
+        (
+            "api-key-login",
+            {"token": "t", "claims": {"redmine_api_key": "c" * 40}},
+            {"key": "c" * 40},
+        ),
+        (
+            "oauth",
+            {"token": "bearer-xyz", "claims": {}},
+            {"requests": {"headers": {"Authorization": "Bearer bearer-xyz"}}},
+        ),
+    ],
+)
+async def test_a_per_user_caller_is_named_by_their_own_credential(
+    mode, token, expected
+):
+    """These modes carry no server-wide credential, which is why the old
+    lookup, built from REDMINE_API_KEY alone, answered None there. A stray
+    server key must not win over the caller's either."""
+    from unittest.mock import MagicMock, patch
+
+    from redmine_mcp_server import _client
+    from redmine_mcp_server.tools import meta
+
+    built = MagicMock()
+    built.user.get.return_value = _user(
+        id=108, login="alice", firstname="Alice", lastname="Example"
+    )
+    with (
+        patch.object(_client, "redmine", None),
+        patch.object(_client, "REDMINE_AUTH_MODE", mode),
+        patch.object(_client, "REDMINE_API_KEY", "server-key"),
+        patch.object(_client, "get_access_token", return_value=MagicMock(**token)),
+        patch.object(_client, "_new_client", return_value=built) as new_client,
+    ):
+        info = await meta._fetch_current_user_info()
+
+    new_client.assert_called_once_with(**expected)
+    assert info == {"id": 108, "login": "alice", "name": "Alice Example"}
+
+
+@pytest.mark.asyncio
+async def test_current_user_is_none_when_the_lookup_fails():
+    from unittest.mock import patch
+
+    from redmine_mcp_server import _client
+    from redmine_mcp_server.tools import meta
+
+    with patch.object(
+        _client, "_get_redmine_client", side_effect=RuntimeError("no credential")
+    ):
+        assert await meta._fetch_current_user_info() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,scopes,expected",
+    [
+        ("oauth-proxy", ["view_project", "search_project", "view_members"], True),
+        ("oauth", ["view_project"], True),
+        ("oauth-proxy", ["view_project", "view_issues"], False),
+        ("api-key-login", ["view_project"], False),
+    ],
+)
+async def test_scope_hint_for_default_scopes_only(monkeypatch, mode, scopes, expected):
+    """oauth-proxy token with only Redmine's defaults gets a scope_hint: a client
+    holding them sees few tools, so the error path alone would rarely fire."""
+    from types import SimpleNamespace
+
+    from redmine_mcp_server.tools import meta
+
+    monkeypatch.setenv("REDMINE_AUTH_MODE", mode)
+    monkeypatch.setattr(
+        meta, "get_access_token", lambda: SimpleNamespace(scopes=scopes)
+    )
+    result = await meta.get_mcp_server_info()
+
+    assert ("scope_hint" in result) is expected
+    if expected:
+        assert result["scope_hint"].startswith(
+            "This token has only Redmine's default scopes."
+        )
+
+
+def test_invoices_and_finance_flags_follow_their_env_vars(monkeypatch):
+    from redmine_mcp_server._env import (
+        SERVER_INFO_PLUGIN_FLAGS,
+        _is_finance_enabled,
+        _is_invoices_enabled,
+    )
+
+    monkeypatch.delenv("REDMINE_INVOICES_ENABLED", raising=False)
+    monkeypatch.delenv("REDMINE_FINANCE_ENABLED", raising=False)
+    assert _is_invoices_enabled() is False
+    assert _is_finance_enabled() is False
+    monkeypatch.setenv("REDMINE_INVOICES_ENABLED", "true")
+    monkeypatch.setenv("REDMINE_FINANCE_ENABLED", "true")
+    assert _is_invoices_enabled() is True
+    assert _is_finance_enabled() is True
+    keys = list(SERVER_INFO_PLUGIN_FLAGS)
+    assert keys.index("orders") + 1 == keys.index("invoices")
+    assert keys.index("invoices") + 1 == keys.index("finance")

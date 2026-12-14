@@ -83,14 +83,14 @@ class TestAnnotationsTable:
             for name, kind in TOOL_KINDS.items()
             if name not in from_extensions
         }
-        assert len(own) == 69
+        assert len(own) == 74
         counts = {kind: 0 for kind in ToolKind}
         for kind in own.values():
             counts[kind] += 1
-        assert counts[ToolKind.READ] == 38
+        assert counts[ToolKind.READ] == 39
         assert counts[ToolKind.WRITE_ADDITIVE] == 7
-        assert counts[ToolKind.WRITE_DESTRUCTIVE] == 18
-        assert counts[ToolKind.WRITE_DESTRUCTIVE_IDEMPOTENT] == 6
+        assert counts[ToolKind.WRITE_DESTRUCTIVE] == 23
+        assert counts[ToolKind.WRITE_DESTRUCTIVE_IDEMPOTENT] == 5
 
 
 async def _registered_tools():
@@ -210,10 +210,10 @@ class TestClassificationCrossChecks:
             # branch.
             if name not in TOOL_KINDS:
                 continue
-            if ActionMode.WRITE in spec.values():
+            if {ActionMode.WRITE, ActionMode.DELETE} & set(spec.values()):
                 assert (
                     TOOL_KINDS[name] is not ToolKind.READ
-                ), f"{name} has WRITE actions but is classified READ"
+                ), f"{name} has WRITE or DELETE actions but is classified READ"
 
     def test_all_mixed_tools_are_covered(self):
         """Guard against a rename silently dropping cross-check coverage.

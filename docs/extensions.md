@@ -317,10 +317,19 @@ Two guarantees stay the extension's own to keep, because neither is middleware.
 `action_dispatch` refuses a `WRITE` action under `REDMINE_MCP_READ_ONLY`, which is
 why the example above routes its write through it rather than calling the API
 directly, and a tool that neither goes through it nor opens with its own
-`is_read_only_mode()` guard still writes. And the wrapping described in
+`is_read_only_mode()` guard still writes. [No-delete mode](tool-reference.md#no-delete-mode)
+works the same way: tag an action that destroys a record `ActionMode.DELETE` so
+`action_dispatch` refuses it under `REDMINE_MCP_DISABLE_DELETE`, or open a
+standalone delete tool with an `is_delete_disabled()` guard after the read-only
+one. And the wrapping described in
 [Prompt injection protection](tool-reference.md#prompt-injection-protection) is
 applied by each tool to the fields it returns, so a tool that hands back
 user-controlled Redmine text passes it through `wrap_insecure_content` itself.
+
+The tool list is fixed at startup, and the server does not serve fastmcp's
+listen streams, so `mcp.notify_tools_changed()` and the other `notify_*`
+methods do nothing. An extension that registers its tools at import time, like
+the example above, needs neither.
 
 ## The surface
 
@@ -330,12 +339,39 @@ These are the names an extension may import from `redmine_mcp_server.extensions`
 |---|---|
 | Registering a family | `ExtensionSpec`, `register_extension` |
 | Defining tools | `mcp`, `plugin_tag`, `offloaded`, `in_thread`, `action_dispatch`, `ActionMode`, `ToolKind` |
-| Reaching Redmine | `get_redmine_client`, `redmine_url`, `handle_redmine_error`, `READ_ONLY_ERROR` |
+| Reaching Redmine | `get_redmine_client`, `redmine_url`, `handle_redmine_error`, `READ_ONLY_ERROR`, `DELETE_DISABLED_ERROR` |
 | Returning content | `wrap_insecure_content` |
-| Validation and environment | `is_positive_int`, `is_true_env`, `is_read_only_mode`, `is_crm_enabled` |
+| Reading a staged upload | `text_from_staged_upload`, `read_staged`, `resolve_staged_upload_owner`, `staged_upload_owner` |
+| Validation and environment | `is_positive_int`, `is_true_env`, `is_read_only_mode`, `is_delete_disabled`, `is_crm_enabled` |
 
 The module docstring of `src/redmine_mcp_server/extensions.py` is the reference for
 what each of them does. Nothing else in the package is a stable import: the private
 helpers behind these names are renamed and moved as the server changes, and an
 extension ships separately from this distribution, so it cannot follow such a
 rename. Import from `redmine_mcp_server.extensions` only, and pin the version.
+
+A tool that takes an `upload_id` from
+[`create_upload_ticket`](tool-reference.md#create_upload_ticket) reads it through one
+of the two staged-upload readers. `text_from_staged_upload` is for a long text that
+becomes a field, the way `description_upload_id` and `notes_upload_id` do: it decodes
+the file as UTF-8 and names the field in its error when that fails. `read_staged`
+hands back the bytes and the uploaded filename unchanged, for a file that is attached
+rather than read.
+
+A staged file belongs to the caller who created its ticket, so both readers take that
+caller as `owner=`, and a slot read without its owner answers like an id that was never
+issued. Get it with `await resolve_staged_upload_owner()` in the tool's async body,
+before any work moves to a worker thread: in the OAuth modes it may ask Redmine who the
+caller is, with one `GET /users/current.json`, when the token carries no `sub`.
+`staged_upload_owner()` is the synchronous part of the same answer, what is known
+without that request.
+
+```python
+@mcp.tool(tags={plugin_tag("acme_widgets")})
+async def manage_widget(action: str, body_upload_id: str) -> dict:
+    owner = await resolve_staged_upload_owner()
+    body, error = text_from_staged_upload(body_upload_id, "body", owner=owner)
+    if error is not None:
+        return error
+    ...
+```

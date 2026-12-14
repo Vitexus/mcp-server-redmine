@@ -18,6 +18,9 @@ Model:
     ``fields`` contain nothing but ``notes``/``private_notes`` (no
     ``uploads``) requires ``add_issue_notes`` instead of ``edit_issues``,
     mirroring Redmine's own note-adding permission check.
+  - ``manage_issue_note(action="edit")`` accepts ``edit_issue_notes`` or
+    ``edit_own_issue_notes``, mirroring Redmine's ``Journal#editable_by?``.
+    Redmine checks if the note belongs to the user.
   - No access token (legacy / legacy-per-user modes, background tasks)
     means no enforcement: those modes have no scopes to check.
   - ``list_tools`` responses are filtered to tools the token can use;
@@ -29,27 +32,38 @@ requirements (see tests/test_auth_factory.py).
 """
 
 import logging
+import os
 from typing import Any, Dict
 
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware
 
 from ._tool_error_middleware import build_error_tool_result
-from .oauth_scopes import TOOL_SCOPES, required_scopes_for_call, tool_visible_for
+from .oauth_scopes import (
+    TOOL_SCOPES,
+    default_scope_hint,
+    required_scopes_for_call,
+    tool_visible_for,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _denial_payload(missing: frozenset, granted: set) -> Dict[str, Any]:
     missing_str = ", ".join(sorted(missing))
+    hint = (
+        "Re-authorize with the missing scope(s) included, or ask the "
+        "Redmine administrator to add them to the OAuth application. "
+        f"Missing scopes: {missing_str}. "
+        f"Granted scopes: {', '.join(sorted(granted)) or '(none)'}."
+    )
+    auth_mode = (os.environ.get("REDMINE_AUTH_MODE") or "legacy").lower()
+    default_hint = default_scope_hint(granted, auth_mode)
+    if default_hint:
+        hint = f"{hint} {default_hint}"
     return {
         "error": ("Access token lacks required OAuth scope(s): " f"{missing_str}."),
-        "hint": (
-            "Re-authorize with the missing scope(s) included, or ask the "
-            "Redmine administrator to add them to the OAuth application. "
-            f"Missing scopes: {missing_str}. "
-            f"Granted scopes: {', '.join(sorted(granted)) or '(none)'}."
-        ),
+        "hint": hint,
         "code": "INSUFFICIENT_SCOPE",
     }
 
@@ -85,7 +99,9 @@ class ScopeEnforcementMiddleware(Middleware):
             )
             return await build_error_tool_result(context, _unmapped_payload(tool_name))
 
-        required = required_scopes_for_call(tool_name, entry, context.message.arguments)
+        required = required_scopes_for_call(
+            tool_name, entry, context.message.arguments, granted
+        )
         if required is None:
             # Per-action entry with unknown/missing action: let the
             # tool's own validation produce the error.

@@ -8,11 +8,14 @@ an extension behind would change what the anti-drift tests in
 ``test_tool_annotations.py`` and ``test_scope_enforcement.py`` count.
 """
 
+import dataclasses
 import importlib
 import logging
 import os
 import subprocess
 import sys
+import uuid
+from types import MappingProxyType
 
 import httpx
 import pytest
@@ -470,6 +473,23 @@ class TestRegistration:
         assert families == ["acme_widgets"]
 
 
+class TestSpecDefaults:
+    def test_no_default_is_a_mapping_proxy(self):
+        """A mappingproxy is unhashable before Python 3.12, and a dataclass
+        refuses an unhashable default when the class is defined, so one here
+        crashes the import of this module on those versions."""
+        defaults = [field.default for field in dataclasses.fields(ExtensionSpec)]
+        assert not any(isinstance(d, MappingProxyType) for d in defaults)
+
+    def test_issue_query_filters_defaults_to_empty_and_read_only(self):
+        spec = ExtensionSpec(
+            family="acme", enabled=lambda: True, tool_kinds={}, tool_scopes={}
+        )
+        assert spec.issue_query_filters == {}
+        with pytest.raises(TypeError):
+            spec.issue_query_filters["cf_1"] = {}
+
+
 class TestStartupLoading:
     def test_misspelled_module_fails_startup(self, monkeypatch):
         monkeypatch.setenv("REDMINE_MCP_EXTENSIONS", "no_such_extension_module")
@@ -851,8 +871,12 @@ class TestAntiDriftWithAnExtensionLoaded:
 
     def test_every_enforced_scope_is_advertised(self, widgets, monkeypatch):
         # Plugin scopes are advertised only under their flag, and the Helpdesk
-        # ticket tool requires scopes of its own, so its flag is on here.
+        # ticket and order tools require scopes of their own, so their flags
+        # are on here.
         monkeypatch.setenv("REDMINE_HELPDESK_TICKETS_ENABLED", "true")
+        monkeypatch.setenv("REDMINE_ORDERS_ENABLED", "true")
+        monkeypatch.setenv("REDMINE_INVOICES_ENABLED", "true")
+        monkeypatch.setenv("REDMINE_FINANCE_ENABLED", "true")
         monkeypatch.setenv("REDMINE_MCP_READ_ONLY", "false")
         enforced = set()
         for entry in TOOL_SCOPES.values():
@@ -965,6 +989,122 @@ class TestReExportedSurface:
         )
         assert spec.advertised_read_scopes == ()
         assert spec.advertised_write_scopes == ()
+
+
+class TestStagedUploadReaders:
+    """The two ways a built-in tool reads an ``upload_id``, for an extension's.
+
+    ``text_from_staged_upload`` is a wrapper rather than a binding, so it is
+    held to the private reader by what it returns for each kind of slot:
+    a ready file, an id nobody issued, a slot that never got its bytes, and
+    bytes that are not text.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _with_address(self, monkeypatch):
+        # These pin the wording a server with an HTTP address gives; the
+        # unit environment has none (#480).
+        monkeypatch.setenv("PUBLIC_HOST", "mcp.example.com")
+
+    @pytest.fixture
+    def attachments_dir(self, tmp_path, monkeypatch):
+        path = tmp_path / "attachments"
+        path.mkdir()
+        monkeypatch.setenv("ATTACHMENTS_DIR", str(path))
+        return path
+
+    @staticmethod
+    def _reserve(owner=None):
+        from redmine_mcp_server import _upload_store
+
+        issued = _upload_store.create_ticket(filename="widget-notes.md", owner=owner)
+        record, reason = _upload_store.redeem_ticket(
+            issued["upload_id"], issued["ticket"]
+        )
+        assert reason is None
+        return issued["upload_id"], record
+
+    def _stage(self, content, owner=None):
+        from redmine_mcp_server import _upload_store
+
+        upload_id, record = self._reserve(owner)
+        _upload_store.staged_path(record).write_bytes(content)
+        _upload_store.mark_ready(upload_id, record, len(content), "x")
+        return upload_id
+
+    @staticmethod
+    def _both(upload_id, label):
+        from redmine_mcp_server.tools.issues import _text_from_staged_upload
+
+        public = extensions.text_from_staged_upload(upload_id, label)
+        assert public == _text_from_staged_upload(upload_id, label)
+        return public
+
+    def test_both_readers_are_exported(self):
+        assert "text_from_staged_upload" in extensions.__all__
+        assert "read_staged" in extensions.__all__
+        assert callable(extensions.text_from_staged_upload)
+
+    def test_read_staged_is_the_store_s_own(self):
+        from redmine_mcp_server import _upload_store
+
+        assert extensions.read_staged is _upload_store.read_staged
+
+    def test_a_ready_file_comes_back_as_text(self, attachments_dir):
+        upload_id = self._stage("Widget-Notiz mit Ümläuten.".encode("utf-8"))
+
+        text, error = self._both(upload_id, "notes")
+
+        assert error is None
+        assert text == "Widget-Notiz mit Ümläuten."
+
+    def test_an_unknown_upload_points_at_create_upload_ticket(self, attachments_dir):
+        text, error = self._both(str(uuid.uuid4()), "notes")
+
+        assert text is None
+        assert "create_upload_ticket" in error["error"]
+
+    def test_a_slot_that_never_got_its_file_is_refused(self, attachments_dir):
+        upload_id, _ = self._reserve()
+
+        text, error = self._both(upload_id, "notes")
+
+        assert text is None
+        assert "never received a file" in error["error"]
+
+    def test_bytes_that_are_not_utf8_name_the_field(self, attachments_dir):
+        upload_id = self._stage(bytes([0xFF, 0xFE]) + b" not text")
+
+        text, error = self._both(upload_id, "widget_body")
+
+        assert text is None
+        assert "not valid UTF-8" in error["error"]
+        assert "staged for widget_body" in error["error"]
+
+    def test_the_owner_resolvers_are_exported(self):
+        from redmine_mcp_server import _caller
+
+        assert "resolve_staged_upload_owner" in extensions.__all__
+        assert "staged_upload_owner" in extensions.__all__
+        assert (
+            extensions.resolve_staged_upload_owner
+            is _caller.resolve_staged_upload_owner
+        )
+        assert extensions.staged_upload_owner is _caller.staged_upload_owner
+
+    def test_the_owner_is_passed_through(self, attachments_dir):
+        upload_id = self._stage(b"Widget-Notiz", owner="redmine-user:5")
+
+        mine = extensions.text_from_staged_upload(
+            upload_id, "notes", owner="redmine-user:5"
+        )
+        theirs = extensions.text_from_staged_upload(
+            upload_id, "notes", owner="redmine-user:6"
+        )
+
+        assert mine == ("Widget-Notiz", None)
+        assert theirs[0] is None
+        assert theirs[1]["error"].startswith(f"No staged upload {upload_id}.")
 
 
 async def _listed() -> set:

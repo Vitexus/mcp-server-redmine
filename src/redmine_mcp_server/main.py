@@ -3,6 +3,7 @@ Main entry point for the MCP Redmine server.
 
 This module uses FastMCP's native HTTP transport for MCP protocol communication.
 The server runs with built-in HTTP endpoints and handles MCP requests natively.
+With ``REDMINE_MCP_TRANSPORT=stdio`` it serves MCP over stdin/stdout instead.
 
 Endpoints:
     - /mcp: Handles MCP requests via streamable HTTP transport.
@@ -42,8 +43,10 @@ from ._mount import (  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-from ._env import get_extension_modules  # noqa: E402
+from ._env import get_extension_modules, get_transport  # noqa: E402
+from ._address_visibility import apply_address_visibility  # noqa: E402
 from ._plugin_visibility import apply_plugin_visibility, plugin_tag  # noqa: E402
+from ._delete_guard_middleware import DeleteGuardMiddleware  # noqa: E402
 from ._tool_allow_list import (  # noqa: E402
     _TOOL_KEY_PREFIX,
     build_tool_allow_list,
@@ -296,6 +299,10 @@ if _hidden:
         ", ".join(_hidden),
     )
 
+# Hide create_upload_ticket when there is no address to POST a file to
+# (#480). The stdio hook in server.py repeats this for any stdio start.
+ADDRESS_VISIBLE = apply_address_visibility(mcp)
+
 # Narrow the surface to REDMINE_MCP_ALLOW_TOOLS, if configured. Middleware
 # rather than a visibility pass, so it filters whatever list the framework
 # hands it and cannot widen the surface if FastMCP moves its internals.
@@ -308,6 +315,11 @@ if TOOL_ALLOW_LIST is not None:
         len(TOOL_ALLOW_LIST.allowed),
         ", ".join(sorted(TOOL_ALLOW_LIST.allowed)),
     )
+
+# No-delete mode also covers deletes that ride on an ordinary write
+# (deleted_attachment_ids, nested _destroy). Always registered: the flag is
+# read per call, like REDMINE_MCP_READ_ONLY.
+mcp.add_middleware(DeleteGuardMiddleware())
 
 REDMINE_AUTH_MODE = os.environ.get("REDMINE_AUTH_MODE", "legacy").lower()
 AUTHENTICATED_AUTH_MODES = {"oauth", "oauth-proxy", "api-key-login"}
@@ -334,6 +346,11 @@ def build_authenticated_app(mcp_instance, auth_provider):
                 "/files/{file_id}",
                 _http_routes.serve_attachment,
                 methods=["GET"],
+            ),
+            Route(
+                "/uploads/{upload_id}",
+                _http_routes.receive_upload,
+                methods=["POST"],
             ),
             Route(
                 "/cleanup/status",
@@ -365,6 +382,18 @@ def build_app():
         from ._per_user import assert_startup_attestation
 
         assert_startup_attestation()
+    elif REDMINE_AUTH_MODE == "trusted-header":
+        from starlette.middleware import Middleware
+        from ._trusted_header import (
+            TrustedHeaderMiddleware,
+            assert_startup_requirements,
+        )
+
+        assert_startup_requirements()
+        return mcp.http_app(
+            stateless_http=True,
+            middleware=[Middleware(TrustedHeaderMiddleware)],
+        )
 
     if REDMINE_AUTH_MODE in AUTHENTICATED_AUTH_MODES and AUTH_PROVIDER is not None:
         return build_authenticated_app(mcp, AUTH_PROVIDER)
@@ -398,22 +427,31 @@ if REDMINE_AUTH_MODE == "api-key-login":
     log_api_key_login_store_path(REDMINE_AUTH_MODE)
 
 
+def run_stdio():
+    """Serve MCP over stdin/stdout to the client that started this process.
+
+    Only ``legacy`` mode fits. The other modes tell callers apart by a token
+    or header on each HTTP request, and a stdio server has a single caller
+    and no requests to read either from. stdout carries the protocol, so the
+    FastMCP banner stays off; logging already goes to stderr.
+    """
+    if REDMINE_AUTH_MODE != "legacy":
+        raise RuntimeError(
+            "REDMINE_MCP_TRANSPORT=stdio needs REDMINE_AUTH_MODE=legacy, got "
+            f"'{REDMINE_AUTH_MODE}'. The other modes authenticate each HTTP "
+            "request and cannot run over stdio."
+        )
+    mcp.run(transport="stdio", show_banner=False)
+
+
 def main():
     """Main entry point for the console script."""
     # Note: .env is already loaded during _client import
     # Note: version/auth mode are logged at module level
     # (works for both direct and uvicorn invocation)
 
-    transport = os.getenv("REDMINE_MCP_TRANSPORT", "http").lower()
-
-    if transport == "stdio":
-        if REDMINE_AUTH_MODE in AUTHENTICATED_AUTH_MODES:
-            logger.error(
-                "stdio transport does not support OAuth mode. Use "
-                "REDMINE_AUTH_MODE=legacy (API key or basic auth) for stdio."
-            )
-            raise SystemExit(1)
-        mcp.run(transport="stdio")
+    if get_transport() == "stdio":
+        run_stdio()
         return
 
     host = os.getenv("SERVER_HOST", "127.0.0.1")

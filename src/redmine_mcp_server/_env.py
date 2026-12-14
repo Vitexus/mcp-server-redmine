@@ -10,13 +10,23 @@ def _is_true_env(var_name: str, default: str = "false") -> bool:
     return os.getenv(var_name, default).strip().lower() in {"1", "true", "yes", "on"}
 
 
+# This fork is fail-closed; upstream defaults to "false". The test suite
+# overrides this constant so upstream tests keep their assumption.
+_READ_ONLY_DEFAULT = "true"
+
+
 def _is_read_only_mode() -> bool:
     """Check if the server is in read-only mode.
 
     Default on (fail-closed): set REDMINE_MCP_READ_ONLY=false to allow
     issue/wiki/time-entry writes.
     """
-    return _is_true_env("REDMINE_MCP_READ_ONLY", "true")
+    return _is_true_env("REDMINE_MCP_READ_ONLY", _READ_ONLY_DEFAULT)
+
+
+def _is_delete_disabled() -> bool:
+    """Check if delete operations are refused (REDMINE_MCP_DISABLE_DELETE)."""
+    return _is_true_env("REDMINE_MCP_DISABLE_DELETE", "false")
 
 
 def _is_agile_enabled() -> bool:
@@ -37,6 +47,38 @@ def _is_checklists_enabled() -> bool:
 def _is_products_enabled() -> bool:
     """Check if RedmineUP Products plugin support is enabled."""
     return _is_true_env("REDMINE_PRODUCTS_ENABLED", "false")
+
+
+def _is_orders_enabled() -> bool:
+    """Check if RedmineUP Products *orders* support is enabled.
+
+    Separate from :func:`_is_products_enabled` even though orders ship inside
+    the same plugin, because the plugin declares them as a project module of
+    their own (``project_module :orders``, beside ``:products``) with their
+    own permissions, so a deployment may enable one without the other. The
+    flag also advertises the order OAuth scopes, and a Redmine OAuth
+    application that does not grant an advertised scope fails consent for the
+    whole list, so turning on orders has to be an opt-in of its own rather
+    than a change under the products flag.
+    """
+    return _is_true_env("REDMINE_ORDERS_ENABLED", "false")
+
+
+def _is_invoices_enabled() -> bool:
+    """Check if RedmineUP Invoices plugin support is enabled.
+
+    A flag of its own, apart from :func:`_is_finance_enabled`, because the two
+    plugins need different minimum CRM versions (Invoices PRO 4.4.x needs CRM
+    4.5.0, Finance PRO 2.2.x needs 4.4.8) and, under OAuth, advertise
+    different permissions: a Redmine OAuth application that does not grant an
+    advertised scope fails consent for the whole list.
+    """
+    return _is_true_env("REDMINE_INVOICES_ENABLED", "false")
+
+
+def _is_finance_enabled() -> bool:
+    """Check if RedmineUP Finance (accounts and operations) support is enabled."""
+    return _is_true_env("REDMINE_FINANCE_ENABLED", "false")
 
 
 def _is_crm_enabled() -> bool:
@@ -61,6 +103,21 @@ def _is_deals_enabled() -> bool:
     return _is_true_env("REDMINE_DEALS_ENABLED", "false")
 
 
+def _crm_note_edit_scopes_enabled() -> bool:
+    """Check if the CRM note *edit* permissions should be advertised (#450).
+
+    CRM PRO 4.5.1 checks ``edit_notes`` (or ``edit_own_notes`` for the
+    author) when a note is edited, so an OAuth token needs them for
+    ``manage_crm_note(action="update")``. Earlier CRM versions do not define
+    either permission, and Redmine fails OAuth consent with ``invalid_scope``
+    for the whole list if one requested scope is unknown, so advertising them
+    unconditionally would break OAuth on every older CRM install. The REST
+    API does not expose plugin versions, so this is an opt-in flag rather
+    than a runtime check. It has no effect unless a CRM flag is on.
+    """
+    return _is_true_env("REDMINE_CRM_NOTE_EDIT_SCOPES", "false")
+
+
 def _crm_edition() -> str:
     """Which build of the RedmineUP CRM plugin this Redmine runs.
 
@@ -83,6 +140,26 @@ def _crm_edition() -> str:
     if value not in {"light", "pro"}:
         raise RuntimeError(
             f"REDMINE_CRM_EDITION must be 'light' or 'pro', got '{value}'."
+        )
+    return value
+
+
+TEXT_FORMATTING_VALUES = ("auto", "textile", "markdown", "common_mark", "none")
+
+
+def get_text_formatting() -> str:
+    """Which markup the Redmine server renders text with (#440).
+
+    Redmine renders notes, descriptions, wiki pages and news with one global
+    Text formatting setting, and the REST API has no settings endpoint, so
+    the server cannot ask for it. ``auto`` (the default) detects it once from
+    an issue page; any other value pins it and skips detection.
+    """
+    value = os.getenv("REDMINE_TEXT_FORMATTING", "").strip().lower() or "auto"
+    if value not in TEXT_FORMATTING_VALUES:
+        raise RuntimeError(
+            "REDMINE_TEXT_FORMATTING must be one of "
+            f"{', '.join(TEXT_FORMATTING_VALUES)}, got '{value}'."
         )
     return value
 
@@ -128,6 +205,9 @@ SERVER_INFO_PLUGIN_FLAGS: dict[str, Callable[[], bool]] = {
     "agile": _is_agile_enabled,
     "checklists": _is_checklists_enabled,
     "products": _is_products_enabled,
+    "orders": _is_orders_enabled,
+    "invoices": _is_invoices_enabled,
+    "finance": _is_finance_enabled,
     "crm": _is_crm_enabled,
     "deals": _is_deals_enabled,
     "dmsf": _is_dmsf_enabled,
@@ -227,12 +307,95 @@ def get_extension_modules() -> list[str]:
     return [name for name in raw.replace(",", " ").split() if name]
 
 
+TRANSPORTS = ("http", "stdio")
+
+
+def get_transport() -> str:
+    """How ``main()`` serves MCP: ``http`` (the default) or ``stdio``.
+
+    ``REDMINE_MCP_TRANSPORT=stdio`` lets a client start the server as its own
+    subprocess and talk to it over stdin/stdout, the one transport that
+    Claude Desktop, Codex CLI and Kiro configure without a bridge. Any other
+    value refuses to start rather than falling back to HTTP, so a typo does
+    not leave the client waiting on a server it never reaches.
+
+    Reads the env var only, unlike :func:`_is_stdio_transport`, which also
+    honours a stdio run that has already started. Its one caller,
+    ``main()``, runs before any run can start, so the two agree there.
+    """
+    value = os.getenv("REDMINE_MCP_TRANSPORT", "").strip().lower() or "http"
+    if value not in TRANSPORTS:
+        raise RuntimeError(
+            f"REDMINE_MCP_TRANSPORT must be one of {', '.join(TRANSPORTS)}, "
+            f"got '{value}'."
+        )
+    return value
+
+
+# Set by the server's run_stdio_async hook: a run can choose stdio without
+# the env var (a bare mcp.run() defaults to it, as does
+# ``fastmcp run --transport stdio``), and then there is no URL either.
+_STDIO_RUNTIME = False
+
+
+def mark_stdio_runtime() -> None:
+    """Record that this process is serving MCP over stdio (#480)."""
+    global _STDIO_RUNTIME
+    _STDIO_RUNTIME = True
+
+
+def _reset_stdio_runtime() -> None:
+    """Forget :func:`mark_stdio_runtime` (tests)."""
+    global _STDIO_RUNTIME
+    _STDIO_RUNTIME = False
+
+
+def _is_stdio_transport() -> bool:
+    """True when the server runs over stdio and so has no URL of its own.
+
+    Either the env var says so, or a stdio run has started in this process
+    (:func:`mark_stdio_runtime`).
+    """
+    if _STDIO_RUNTIME:
+        return True
+    return os.getenv("REDMINE_MCP_TRANSPORT", "").strip().lower() == "stdio"
+
+
 def _get_int_env(var_name: str, default: int) -> int:
     """Parse an integer environment variable, falling back to default."""
     try:
         return int(os.getenv(var_name, str(default)))
     except (ValueError, TypeError):
         return default
+
+
+def get_notification_budget() -> tuple[int, int]:
+    """The notification budget and its window in minutes (#469).
+
+    ``REDMINE_MCP_NOTIFY_BUDGET`` is how many notifications one caller may
+    cause in the window before the result carries a warning. Unset or ``0``
+    switches the warning off, which is the default.
+    ``REDMINE_MCP_NOTIFY_WINDOW_MIN`` is the window, 30 minutes by default.
+
+    Raises ``RuntimeError`` for a value that is not a whole number, a
+    negative budget or a window below one minute, so a typo fails at startup
+    instead of switching the warning off without a word.
+    """
+
+    def read(var_name: str, default: int, lowest: int) -> int:
+        raw = os.getenv(var_name, "").strip()
+        if not raw:
+            return default
+        if not raw.isdigit() or int(raw) < lowest:
+            raise RuntimeError(
+                f"{var_name} must be a whole number of at least {lowest}, got {raw!r}"
+            )
+        return int(raw)
+
+    return (
+        read("REDMINE_MCP_NOTIFY_BUDGET", 0, 0),
+        read("REDMINE_MCP_NOTIFY_WINDOW_MIN", 30, 1),
+    )
 
 
 def get_redmine_timeout() -> tuple[float, float] | None:
@@ -256,6 +419,18 @@ def get_redmine_timeout() -> tuple[float, float] | None:
     if seconds <= 0:
         return None
     return (min(10.0, float(seconds)), float(seconds))
+
+
+def get_redmine_user_agent() -> str | None:
+    """Return the ``User-Agent`` to send to Redmine, or ``None`` for the default.
+
+    ``REDMINE_USER_AGENT`` exists for reverse proxies and WAFs in front of
+    Redmine that refuse the stock ``python-requests/x.y`` / ``python-httpx/x.y``
+    agents: without it every call fails with a 403 or a dropped connection
+    that does not say why. Unset or blank keeps each library's own default.
+    """
+    value = (os.getenv("REDMINE_USER_AGENT") or "").strip()
+    return value or None
 
 
 def _get_upload_file_roots() -> list[str]:

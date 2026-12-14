@@ -7,12 +7,14 @@ when read-only mode is enabled, and read tools still work.
 
 import os
 import pytest
+
 from unittest.mock import Mock, patch
 
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from redmine_mcp_server import _env  # noqa: E402
 from redmine_mcp_server._env import _is_read_only_mode  # noqa: E402
 from redmine_mcp_server.tools.issues import (  # noqa: E402
     create_redmine_issue,
@@ -40,7 +42,8 @@ class TestIsReadOnlyMode:
         with patch.dict(os.environ, {"REDMINE_MCP_READ_ONLY": "false"}):
             assert _is_read_only_mode() is False
 
-    def test_true_when_env_unset(self):
+    def test_true_when_env_unset(self, monkeypatch):
+        monkeypatch.setattr(_env, "_READ_ONLY_DEFAULT", "true")
         with patch.dict(os.environ, {}, clear=True):
             assert _is_read_only_mode() is True
 
@@ -60,7 +63,10 @@ class TestWriteToolsBlockedInReadOnly:
     @pytest.mark.asyncio
     @patch("redmine_mcp_server._cleanup._ensure_cleanup_started")
     @patch("redmine_mcp_server._client.redmine")
-    async def test_create_issue_blocked_when_unset(self, mock_redmine, mock_cleanup):
+    async def test_create_issue_blocked_when_unset(
+        self, mock_redmine, mock_cleanup, monkeypatch
+    ):
+        monkeypatch.setattr(_env, "_READ_ONLY_DEFAULT", "true")
         # Fail-closed: with the env var completely absent, writes must still
         # be blocked (this is the production default).
         env = os.environ.copy()

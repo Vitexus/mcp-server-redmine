@@ -74,8 +74,11 @@ Read-only mode is the exception, and the one thing a tool here has to
 apply itself: nothing in the middleware stack enforces it, so a built-in
 write tool either goes through :func:`action_dispatch`, which refuses a
 ``WRITE`` action under ``REDMINE_MCP_READ_ONLY``, or opens with its own
-``is_read_only_mode()`` guard. An extension's write tools do the same. The
-same is true of ``wrap_insecure_content`` on user-controlled text.
+``is_read_only_mode()`` guard. An extension's write tools do the same. No-delete
+mode (``REDMINE_MCP_DISABLE_DELETE``) works the same way: tag an action that
+destroys a record ``ActionMode.DELETE``, or open a standalone delete tool with
+an ``is_delete_disabled()`` guard after the read-only one. The same is true of
+``wrap_insecure_content`` on user-controlled text.
 
 Besides the spec, the names in ``__all__`` are the rest of the contract:
 the building blocks a tool needs, re-exported without their leading
@@ -86,19 +89,21 @@ private module layout, is what it depends on.
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from types import MappingProxyType
-from typing import Dict, NoReturn
+from typing import Any, Dict, NoReturn
 
-from . import _client
+from . import _caller, _client, _upload_store
 from ._annotations import TOOL_KINDS, ToolKind
 from ._decorators import ActionMode, action_dispatch
 from ._env import (
     SERVER_INFO_PLUGIN_FLAGS,
     _is_crm_enabled,
+    _is_delete_disabled,
     _is_read_only_mode,
     _is_true_env,
 )
-from ._errors import _READ_ONLY_ERROR, _handle_redmine_error
+from ._errors import _DELETE_DISABLED_ERROR, _READ_ONLY_ERROR, _handle_redmine_error
 from ._extension_registry import REGISTERED_EXTENSIONS
 from ._offload import in_thread, offloaded
 from ._plugin_visibility import PLUGIN_FLAGS, plugin_tag
@@ -109,6 +114,7 @@ from .server import mcp
 
 __all__ = [
     "ActionMode",
+    "DELETE_DISABLED_ERROR",
     "ExtensionSpec",
     "READ_ONLY_ERROR",
     "ToolKind",
@@ -117,14 +123,19 @@ __all__ = [
     "handle_redmine_error",
     "in_thread",
     "is_crm_enabled",
+    "is_delete_disabled",
     "is_positive_int",
     "is_read_only_mode",
     "is_true_env",
     "mcp",
     "offloaded",
     "plugin_tag",
+    "read_staged",
     "redmine_url",
     "register_extension",
+    "resolve_staged_upload_owner",
+    "staged_upload_owner",
+    "text_from_staged_upload",
     "wrap_insecure_content",
 ]
 
@@ -134,10 +145,31 @@ __all__ = [
 get_redmine_client = _client._get_redmine_client
 handle_redmine_error = _handle_redmine_error
 READ_ONLY_ERROR = _READ_ONLY_ERROR
+DELETE_DISABLED_ERROR = _DELETE_DISABLED_ERROR
 is_crm_enabled = _is_crm_enabled
+is_delete_disabled = _is_delete_disabled
 is_positive_int = _is_positive_int
 is_read_only_mode = _is_read_only_mode
 is_true_env = _is_true_env
+
+# The raw reader behind every built-in ``upload_id``: the bytes and the
+# filename the ticket was created with, for a tool that attaches the file
+# rather than reading it as text. A binding like the ones above, since
+# ``_upload_store`` imports nothing from the rest of the package. Pass it
+# ``owner=`` from ``resolve_staged_upload_owner()``: a slot is readable only
+# by the caller that created its ticket, and without an owner a bound slot
+# answers as an unknown id.
+read_staged = _upload_store.read_staged
+
+# Who the caller is, for the ``owner`` both staged-upload readers take.
+# ``resolve_staged_upload_owner`` is a coroutine that may ask Redmine once,
+# in the OAuth modes when the token carries no ``sub``, so await it in the
+# tool's async body before anything moves to a worker thread.
+# ``staged_upload_owner`` is the synchronous part, the answer available
+# without asking Redmine, for code that only needs to know whether there is
+# one.
+resolve_staged_upload_owner = _caller.resolve_staged_upload_owner
+staged_upload_owner = _caller.staged_upload_owner
 
 
 def redmine_url() -> str | None:
@@ -150,6 +182,45 @@ def redmine_url() -> str | None:
     built-in plugin tool reads it through the module for the same reason.
     """
     return _client.REDMINE_URL
+
+
+def text_from_staged_upload(
+    upload_id: str, label: str, owner: str | None = None
+) -> tuple[str | None, Dict[str, Any] | None]:
+    """Read a staged upload as the whole new text of a field.
+
+    What every built-in ``*_upload_id`` parameter reads through, so an
+    extension tool that takes one behaves the same way: the caller writes
+    the text to a file, sends it with ``create_upload_ticket``'s route, and
+    names the ``upload_id`` instead of writing the text into an argument.
+    That route exists only when ``create_upload_ticket`` is listed (the
+    server has an HTTP address, #480); otherwise no id can exist and the
+    caller passes the text inline.
+
+    Returns ``(text, None)``, the file decoded as UTF-8, or
+    ``(None, {"error": ...})``. ``label`` names the field in the one error
+    this function writes itself, for bytes that are not valid UTF-8 ("The
+    file staged for notes is not valid UTF-8 ..."). Every other error -- an
+    id that is not a UUID, an unknown upload, a slot that never received a
+    file, an expired one -- is :func:`read_staged`'s, unchanged, so it reads
+    the same from an extension's tool as from a built-in one. The file is
+    left in place either way.
+
+    ``owner`` is the caller's identity from :func:`resolve_staged_upload_owner`.
+    A slot is bound to the caller that created its ticket, and a bound slot
+    read without its owner answers like an unknown id, so a tool that leaves
+    it out can read only slots created where callers are not told apart.
+
+    A wrapper rather than a binding, unlike the aliases above, because the
+    reader lives in ``tools.issues``, and importing that at module level
+    would make importing this module import the whole tool tree -- the
+    reason :func:`_check_issue_seams` imports it locally too. Resolving the
+    name per call also means a test that patches the private reader patches
+    this one with it.
+    """
+    from .tools.issues import _text_from_staged_upload
+
+    return _text_from_staged_upload(upload_id, label, owner=owner)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -243,7 +314,9 @@ class ExtensionSpec:
     advertised_read_scopes: Sequence[str] = ()
     advertised_write_scopes: Sequence[str] = ()
     issue_update_keys: Sequence[str] = ()
-    issue_query_filters: Mapping[str, Mapping[str, object]] = MappingProxyType({})
+    issue_query_filters: Mapping[str, Mapping[str, object]] = dataclass_field(
+        default_factory=lambda: MappingProxyType({})
+    )
     issue_payload_skip_keys: Sequence[str] = ()
 
 

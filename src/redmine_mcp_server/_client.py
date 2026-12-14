@@ -18,20 +18,25 @@ Tests patch this module's attributes directly, e.g.
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import os
 import threading
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import Literal, Optional, Union
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from fastmcp.server.dependencies import get_access_token, get_http_request
+from fastmcp.server.dependencies import (  # noqa: F401 (read via globals())
+    get_access_token,
+    get_http_request,
+)
 from redminelib import Redmine
 from redminelib.engines import SyncEngine
 
-from ._env import get_redmine_timeout
+from ._env import get_redmine_timeout, get_redmine_user_agent
 
 logger = logging.getLogger("redmine_mcp_server")
 
@@ -177,6 +182,18 @@ def _build_requests_config() -> dict:
         if proxies:
             requests_config["proxies"] = proxies
 
+    user_agent = get_redmine_user_agent()
+    if user_agent:
+        # python-redmine and our own sessions setattr() this onto
+        # `session.headers`, which replaces requests' defaults (Accept,
+        # Accept-Encoding, Connection) rather than adding to them: start
+        # from those defaults so only the agent changes.
+        from requests.utils import default_headers
+
+        headers = default_headers()
+        headers["User-Agent"] = user_agent
+        requests_config["headers"] = headers
+
     return requests_config
 
 
@@ -224,18 +241,27 @@ def _new_client(**kwargs) -> Redmine:
     requests_config = _build_requests_config()
     caller_requests = kwargs.pop("requests", None)
     if caller_requests:
-        requests_config = {**requests_config, **caller_requests}
+        merged = {**requests_config, **caller_requests}
+        # The caller's headers (an Authorization header) must not drop the
+        # shared ones (REDMINE_USER_AGENT), nor the other way round.
+        if "headers" in requests_config and "headers" in caller_requests:
+            headers = requests_config["headers"].copy()
+            headers.update(caller_requests["headers"])
+            merged["headers"] = headers
+        requests_config = merged
     if requests_config:
         kwargs["requests"] = requests_config
     return g["Redmine"](g["REDMINE_URL"], engine=TimeoutSyncEngine, **kwargs)
 
 
 def httpx_ssl_kwargs(url: Optional[str] = None) -> dict:
-    """Return `verify`/`cert` kwargs for an httpx client talking to Redmine.
+    """Return `verify`/`cert`/`headers` kwargs for an httpx client talking to Redmine.
 
     httpx defaults to full verification and knows nothing about
     REDMINE_SSL_VERIFY / REDMINE_SSL_CERT, so every httpx call site aimed at
-    the configured Redmine server has to pass these explicitly.
+    the configured Redmine server has to pass these explicitly. The same goes
+    for REDMINE_USER_AGENT, carried as a client-level ``headers`` entry:
+    a caller that sets client-level headers of its own must merge them.
 
     When ``url`` is given, the settings apply only if it points at the
     configured Redmine host, so a relaxed setting never follows a download
@@ -251,6 +277,9 @@ def httpx_ssl_kwargs(url: Optional[str] = None) -> dict:
     client_cert = _resolve_client_cert()
     if client_cert is not None:
         kwargs["cert"] = client_cert
+    user_agent = get_redmine_user_agent()
+    if user_agent:
+        kwargs["headers"] = {"User-Agent": user_agent}
     return kwargs
 
 
@@ -393,6 +422,109 @@ def _reject_event_loop_thread() -> None:
     )
 
 
+@dataclass(frozen=True)
+class RequestCredential:
+    """The Redmine credential the current request carries (#440).
+
+    ``kind`` names the auth path it came from; exactly one of ``api_key``,
+    ``bearer`` or ``basic`` is set.
+    """
+
+    kind: Literal["api-key-login", "bearer", "per-user", "legacy"]
+    api_key: Optional[str] = None
+    bearer: Optional[str] = None
+    basic: Optional[tuple[str, str]] = None
+
+    def httpx_kwargs(self) -> dict:
+        """Keyword arguments that authenticate an httpx request with it."""
+        if self.api_key:
+            return {"headers": {"X-Redmine-API-Key": self.api_key}}
+        if self.bearer:
+            return {"headers": {"Authorization": f"Bearer {self.bearer}"}}
+        return {"auth": self.basic}
+
+    def cache_key(self) -> str:
+        """A stable key that never contains the secret itself."""
+        secret = self.api_key or self.bearer or "\0".join(self.basic or ())
+        return f"{self.kind}:" + hashlib.sha256(secret.encode()).hexdigest()
+
+
+def resolve_request_credential(*, strict: bool) -> Optional[RequestCredential]:
+    """Work out whose Redmine credential this request carries, without I/O.
+
+    The branch order is the one ``_get_redmine_client`` has always used.
+    ``strict=True`` raises ``PerUserAuthError`` where the client builder
+    must refuse; ``strict=False`` returns ``None`` instead. Legacy mode with
+    no credentials returns ``None`` in both, since ``_build_legacy_client``
+    owns that error.
+    """
+    from ._per_user import PerUserAuthError
+
+    g = globals()
+
+    # api-key-login: the caller's own Redmine key rides on the verified
+    # token's claims. This must be checked BEFORE the bearer branch below,
+    # which fires on the mere presence of an access token without comparing
+    # the mode -- in this mode one is always present, so the bearer would be
+    # forwarded to Redmine, which knows nothing about it.
+    if g["REDMINE_AUTH_MODE"] == "api-key-login":
+        token = g["get_access_token"]()
+        claims = getattr(token, "claims", None) if token is not None else None
+        key = claims.get("redmine_api_key") if isinstance(claims, dict) else None
+        if not isinstance(key, str) or not key:
+            if not strict:
+                return None
+            raise PerUserAuthError(
+                "api-key-login: no Redmine API key is bound to this request. "
+                "Reconnect to sign in again."
+            )
+        return RequestCredential(kind="api-key-login", api_key=key)
+
+    # trusted-header: the request runs as the user the proxy names, through
+    # the administrator key plus X-Redmine-Switch-User, which only
+    # _get_redmine_client sets up, after a Redmine lookup. No credential here
+    # can carry that, and falling through would hand out the bare
+    # administrator key as a legacy one.
+    if g["REDMINE_AUTH_MODE"] == "trusted-header":
+        if not strict:
+            return None
+        raise PerUserAuthError(
+            "trusted-header: the request carries no credential of its own; "
+            "Redmine calls go through _get_redmine_client."
+        )
+
+    # OAuth mode: per-request bearer token from FastMCP's native auth.
+    # get_access_token() returns None outside an authenticated request
+    # (e.g., legacy mode, or background tasks).
+    access_token = g["get_access_token"]()
+    if access_token is not None and access_token.token:
+        return RequestCredential(kind="bearer", bearer=access_token.token)
+
+    # legacy-per-user mode: per-request key from the X-Redmine-API-Key header.
+    if g["REDMINE_AUTH_MODE"] == "legacy-per-user":
+        from ._per_user import resolve_per_user_key
+
+        try:
+            request = g["get_http_request"]()
+        except RuntimeError:
+            request = None
+        try:
+            key = resolve_per_user_key(request)
+        except PerUserAuthError:
+            if strict:
+                raise
+            return None
+        return RequestCredential(kind="per-user", api_key=key)
+
+    if g["REDMINE_API_KEY"]:
+        return RequestCredential(kind="legacy", api_key=g["REDMINE_API_KEY"])
+    if g["REDMINE_USERNAME"] and g["REDMINE_PASSWORD"]:
+        return RequestCredential(
+            kind="legacy", basic=(g["REDMINE_USERNAME"], g["REDMINE_PASSWORD"])
+        )
+    return None
+
+
 def _get_redmine_client() -> Redmine:
     _reject_event_loop_thread()
 
@@ -404,50 +536,39 @@ def _get_redmine_client() -> Redmine:
     if g["redmine"] is not None:
         return g["redmine"]
 
-    # api-key-login: the caller's own Redmine key rides on the verified
-    # token's claims. This must be checked BEFORE the bearer branch below,
-    # which fires on the mere presence of an access token without comparing
-    # the mode -- in this mode one is always present, so the bearer would be
-    # forwarded to Redmine, which knows nothing about it.
-    if g["REDMINE_AUTH_MODE"] == "api-key-login":
-        from ._per_user import PerUserAuthError
-
-        token = get_access_token()
-        claims = getattr(token, "claims", None) if token is not None else None
-        key = claims.get("redmine_api_key") if isinstance(claims, dict) else None
-        if not isinstance(key, str) or not key:
-            raise PerUserAuthError(
-                "api-key-login: no Redmine API key is bound to this request. "
-                "Reconnect to sign in again."
-            )
-        return _new_client(key=key)
-
-    # OAuth mode: per-request bearer token from FastMCP's native auth.
-    # get_access_token() returns None outside an authenticated request
-    # (e.g., legacy mode, or background tasks).
-    access_token = get_access_token()
-    if access_token is not None and access_token.token:
-        # Per-request client with Bearer token (cannot be cached)
-        headers = {"Authorization": f"Bearer {access_token.token}"}
-        return _new_client(requests={"headers": headers})
-
-    # legacy-per-user mode: per-request key from the X-Redmine-API-Key header.
-    if g["REDMINE_AUTH_MODE"] == "legacy-per-user":
-        from ._per_user import (
-            maybe_log_identity,
-            resolve_per_user_key,
-            validate_key_with_redmine,
-        )
+    # trusted-header: an authenticating proxy names the caller's Redmine
+    # login in a request header, and every call switches to that user through
+    # the administrator key, once Redmine confirms the key is still an
+    # administrator's. Decided by the mode alone, before
+    # resolve_request_credential, which would hand back the bare
+    # administrator key as a legacy credential.
+    if g["REDMINE_AUTH_MODE"] == "trusted-header":
+        from ._trusted_header import resolve_trusted_login
 
         try:
             request = get_http_request()
         except RuntimeError:
             request = None
-        key = resolve_per_user_key(request)  # raises PerUserAuthError
+        login = resolve_trusted_login(request)  # raises PerUserAuthError
+        return _new_client(key=g["REDMINE_API_KEY"], impersonate=login)
+
+    cred = resolve_request_credential(strict=True)
+
+    if cred is not None and cred.kind == "api-key-login":
+        return _new_client(key=cred.api_key)
+
+    if cred is not None and cred.kind == "bearer":
+        # Per-request client with Bearer token (cannot be cached)
+        headers = {"Authorization": f"Bearer {cred.bearer}"}
+        return _new_client(requests={"headers": headers})
+
+    if cred is not None and cred.kind == "per-user":
+        from ._per_user import maybe_log_identity, validate_key_with_redmine
+
         # Redmine serves an unknown key as anonymous on public data (#290).
-        validate_key_with_redmine(key)  # raises PerUserAuthError on 401
-        client = _new_client(key=key)
-        maybe_log_identity(client, key)
+        validate_key_with_redmine(cred.api_key)  # raises PerUserAuthError on 401
+        client = _new_client(key=cred.api_key)
+        maybe_log_identity(client, cred.api_key)
         return client
 
     # Legacy mode: an explicitly set module attribute wins (tests patch it),

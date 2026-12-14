@@ -18,10 +18,21 @@ built without ``auth=`` and behaves as before.
 import logging
 import os
 
+import fastmcp
 from fastmcp import FastMCP
 
+from ._address_visibility import ADDRESS_TAG
 from ._annotations import annotations_for
-from ._env import _is_scope_enforcement_enabled
+from ._env import (
+    _is_scope_enforcement_enabled,
+    get_notification_budget,
+    get_text_formatting,
+    mark_stdio_runtime,
+)
+from ._notification_budget import NotificationBudgetMiddleware
+from ._notifications_middleware import MailHintMiddleware
+from ._text_formatting import SERVER_INSTRUCTIONS
+from ._text_formatting_middleware import TextFormattingMiddleware
 from ._tool_error_middleware import (
     CleanValidationErrorMiddleware,
     ToolErrorFlagMiddleware,
@@ -138,6 +149,21 @@ def _register_middlewares(mcp_instance, auth_provider) -> None:
     # tool and every middleware registered after it.
     mcp_instance.add_middleware(ToolErrorFlagMiddleware())
     mcp_instance.add_middleware(CleanValidationErrorMiddleware())
+    # Every auth mode: tell the model which markup Redmine renders (#440).
+    # Reading the setting here makes an invalid value fail at startup.
+    get_text_formatting()
+    mcp_instance.add_middleware(TextFormattingMiddleware())
+    # Every auth mode: say which write tools make Redmine send email (#401).
+    # After TextFormattingMiddleware, so the hint is in the description
+    # before the formatting block is appended to it.
+    mcp_instance.add_middleware(MailHintMiddleware())
+    # Opt-in: warn when one caller sends many notifications (#469). Reading
+    # the setting here makes an invalid value fail at startup.
+    budget, window_minutes = get_notification_budget()
+    if budget:
+        mcp_instance.add_middleware(
+            NotificationBudgetMiddleware(budget, window_minutes)
+        )
     if auth_provider is None:
         # Legacy modes carry no OAuth scopes; nothing to enforce.
         return
@@ -191,6 +217,26 @@ class _AnnotatingFastMCP(FastMCP):
 
         return decorator
 
+    async def run_stdio_async(self, *args, **kwargs):
+        """Serve over stdio, after hiding the tools that need an address.
 
-mcp = _AnnotatingFastMCP("redmine_mcp_tools", auth=AUTH_PROVIDER)
+        ``mcp.run()`` with no transport, ``main.run_stdio()`` and
+        ``fastmcp run --transport stdio`` all land here, with or without
+        ``REDMINE_MCP_TRANSPORT=stdio``. Marking the process makes every
+        later address check answer "none", and the tools that hand out a URL
+        drop out of ``tools/list`` before any client connects (#480).
+        """
+        mark_stdio_runtime()
+        self.disable(tags={ADDRESS_TAG})
+        await super().run_stdio_async(*args, **kwargs)
+
+
+# This server never publishes list or resource changes, so it does not serve
+# listen streams (protocol 2026-07-28) or advertise listChanged/subscribe to
+# those clients. fastmcp reads this setting only when an instance is built.
+fastmcp.settings.enable_subscriptions_listen = False
+
+mcp = _AnnotatingFastMCP(
+    "redmine_mcp_tools", auth=AUTH_PROVIDER, instructions=SERVER_INSTRUCTIONS
+)
 _register_middlewares(mcp, AUTH_PROVIDER)

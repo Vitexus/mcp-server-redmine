@@ -98,9 +98,9 @@ TOOL_KINDS: Dict[str, ToolKind] = {
     # Destructive, not additive: the customer email cannot be recalled,
     # and status_id can change the ticket's status.
     "send_helpdesk_email_reply": ToolKind.WRITE_DESTRUCTIVE,
-    # get reads; set_contact replaces the contact and repeating it with the
-    # same contact changes nothing more.
-    "manage_helpdesk_ticket": ToolKind.WRITE_DESTRUCTIVE_IDEMPOTENT,
+    # get reads; set_contact replaces the contact; create opens a new ticket
+    # on every call, so the tool as a whole is not idempotent.
+    "manage_helpdesk_ticket": ToolKind.WRITE_DESTRUCTIVE,
     # --- wiki ---
     "manage_redmine_wiki_page": ToolKind.WRITE_DESTRUCTIVE,
     # --- documents ---
@@ -153,6 +153,15 @@ TOOL_KINDS: Dict[str, ToolKind] = {
     "add_deal_product": ToolKind.WRITE_ADDITIVE,
     "manage_crm_note": ToolKind.WRITE_DESTRUCTIVE,  # get/create/update/delete
     "list_crm_queries": ToolKind.READ,
+    # A manage_X tool with only read actions (list, get), so readOnlyHint
+    # applies to the whole tool.
+    "manage_order": ToolKind.READ,
+    # Invoices: list/get/create/update/delete in one dispatcher.
+    "manage_invoice": ToolKind.WRITE_DESTRUCTIVE,
+    "manage_invoice_payment": ToolKind.WRITE_DESTRUCTIVE,  # list/get/create/delete
+    # Finance: accounts and operations, each list/get/create/update/delete.
+    "manage_finance_account": ToolKind.WRITE_DESTRUCTIVE,
+    "manage_finance_operation": ToolKind.WRITE_DESTRUCTIVE,
     # --- MCP Apps ---
     "show_triage_board": ToolKind.READ,
     "get_triage_board_data": ToolKind.READ,

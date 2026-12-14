@@ -61,7 +61,19 @@ Restart Redmine after the change.
 >
 > The only safe way to override a single Doorkeeper option in a Redmine deployment is to edit the existing `Doorkeeper.configure` block in `30-redmine.rb` in place. Track the change as a deployment patch (e.g., a Dockerfile `RUN sed -i ...` step) so it survives Redmine upgrades.
 
-### 2c. Verify
+### 2c. Optional: name the user in the introspection response
+
+A file staged with [`create_upload_ticket`](tool-reference.md#create_upload_ticket) is bound to the user who created the ticket, so the server needs to know who that is. Doorkeeper's introspection response says which application a token belongs to but not which user, so by default the server asks Redmine with one `GET /users/current.json` each time a ticket is created and each time a staged file is read back. To spare that request, have Doorkeeper include the user's id as `sub`. In the same `Doorkeeper.configure` block of `config/initializers/30-redmine.rb` you edited in Step 2b, add:
+
+```ruby
+    custom_introspection_response do |token, _context|
+      { sub: token.resource_owner_id.to_s }
+    end
+```
+
+Doorkeeper merges this into the response it already sends. The value has to be the Redmine user id, as above, and not the login: it names the same user the lookup would, so slots created before and after the change still match. Restart Redmine after the change. Nothing on the MCP server needs to be configured; it uses `sub` whenever the response carries one.
+
+### 2d. Verify
 
 ```bash
 curl -X POST $REDMINE_URL/oauth/introspect \
@@ -254,19 +266,69 @@ Notes:
   `enforce_configured_scopes`, so on Light a deal scope cannot be held by
   the OAuth application and requesting it fails consent with
   `invalid_scope` -- which would break `manage_contact` too.
+- Either CRM flag advertises the note scopes `add_notes`, `delete_notes`
+  and `delete_own_notes` unless the server is read-only. CRM PRO 4.5.1
+  checks `edit_notes` (or `edit_own_notes`) for editing a note instead,
+  and those two are advertised only with `REDMINE_CRM_NOTE_EDIT_SCOPES=true`
+  on top, because earlier CRM versions do not define them and the REST API
+  gives the server no way to tell the version. Tick both on the Redmine
+  OAuth application before turning the flag on; a token issued without them
+  keeps getting access denied on `manage_crm_note(action="update")` until
+  the client re-authorizes.
+- `REDMINE_HELPDESK_ENABLED` advertises `send_response` unless the server is
+  read-only, because Helpdesk 4.5 denies `send_helpdesk_email_reply` without
+  it. Tick it on the Redmine OAuth application before turning the flag on or
+  upgrading, or narrow `REDMINE_MCP_SCOPES`; otherwise consent fails with
+  `invalid_scope`. A token issued without it keeps getting `FORBIDDEN` on
+  Helpdesk 4.5 until the client re-authorizes. The tool does not require the
+  scope, so tokens without it can still send on older Helpdesk versions.
 - `manage_helpdesk_ticket` sits behind `REDMINE_HELPDESK_TICKETS_ENABLED`,
   which advertises `view_helpdesk_tickets`, `view_contacts` and
   `view_private_contacts`, plus `edit_helpdesk_tickets` unless the server is
   read-only. Tick them on the Redmine OAuth application before turning the
   flag on, or narrow `REDMINE_MCP_SCOPES`; otherwise consent fails with
-  `invalid_scope`. `REDMINE_HELPDESK_ENABLED` on its own advertises nothing
-  extra. Unlike the CRM tools, this one does require its scopes (`get`:
+  `invalid_scope`. Unlike the CRM tools, this one does require its scopes (`get`:
   `view_issues` and `view_helpdesk_tickets`; `set_contact` adds
-  `edit_helpdesk_tickets` and `view_contacts`), since they are only
+  `edit_helpdesk_tickets` and `view_contacts`; `create` needs `add_issues`,
+  `view_contacts` and `edit_helpdesk_tickets`), since they are only
   advertised under the flag that also lists the tool.
+- `manage_invoice` and `manage_invoice_payment` sit behind
+  `REDMINE_INVOICES_ENABLED`, which advertises `view_invoices` always and, unless
+  the server is read-only, `add_invoices`, `edit_invoices`, `delete_invoices` and
+  `edit_invoice_payments`. `manage_finance_account` and `manage_finance_operation`
+  sit behind `REDMINE_FINANCE_ENABLED`, which advertises `view_finances` always
+  and, unless read-only, `add_operations`, `edit_operations`, `delete_operations`,
+  `edit_accounts` and `delete_accounts`. Tick them on the Redmine OAuth
+  application before turning a flag on, or narrow `REDMINE_MCP_SCOPES`; otherwise
+  consent fails with `invalid_scope`. Both families enforce their scopes: each
+  write action needs its own permission plus the view permission, because the
+  tool re-reads the record after every write, and creating an invoice, account or
+  operation also needs `view_project`. The permissions exist in Invoices 4.4.2
+  and Finance 2.2.0; older builds may not define them.
+- `manage_order` sits behind `REDMINE_ORDERS_ENABLED`, which advertises
+  `view_orders` and `view_orders_list` in both read-only and read-write mode
+  (the tool has no write action). Tick them on the Redmine OAuth application
+  before turning the flag on, or narrow `REDMINE_MCP_SCOPES`; otherwise
+  consent fails with `invalid_scope`. Orders get their own flag rather than
+  riding `REDMINE_PRODUCTS_ENABLED` because the Products plugin declares
+  them as a separate project module with its own permissions. Like
+  `manage_helpdesk_ticket`, the tool requires its scopes (`list`:
+  `view_orders_list`, the permission `orders#index` checks against the token;
+  `get`: `view_orders`). The rows a `list` returns are filtered by
+  `view_orders` on the user's roles, not on the token, so the user still
+  needs that role permission to see any order.
 - A notes-only `update_redmine_issue` call (fields containing nothing but
-  `notes` / `private_notes`, no uploads) requires `add_issue_notes` instead
-  of `edit_issues`, mirroring Redmine's own note-adding permission.
+  `notes` / `private_notes`, and no `uploads`, `description_edits` or
+  `description_upload_id`) requires `add_issue_notes` instead of
+  `edit_issues`, mirroring Redmine's own note-adding permission.
+- Making a note private needs `set_notes_private` as well: `private_notes:
+  true` on `update_redmine_issue`, or any `private_notes` value on a
+  `manage_issue_note` edit.
+- A client that requests no scopes is granted Redmine's defaults, its public
+  permissions (`view_project`, `search_project`, `view_members`), and sees
+  only the few tools they allow. In `oauth-proxy` mode the server forwards no
+  scope in that case. `get_mcp_server_info` then returns a `scope_hint`;
+  configure the client to request the scopes listed in `scopes_supported`.
 
 ### Tokens issued before scope enforcement
 

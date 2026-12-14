@@ -7,6 +7,510 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- RedmineUP Invoices and Finance support, each behind its own flag.
+  `REDMINE_INVOICES_ENABLED` lists `manage_invoice` (list, get, create, update,
+  delete, with invoice lines) and `manage_invoice_payment` (list, get, create,
+  delete). `REDMINE_FINANCE_ENABLED` lists `manage_finance_account` and
+  `manage_finance_operation` (each list, get, create, update, delete). Both
+  plugins answer updates and deletes with an empty success even when they did
+  nothing, so every write re-reads the record and reports what it found. An
+  invoice update keeps the current discount, which the plugin would otherwise
+  reset to 0, and an unknown project is refused instead of filing the invoice
+  in the first invoice project. In OAuth mode each flag advertises its own
+  permissions. They need Invoices 4.4.2 (with CRM 4.5.0) and Finance 2.2.0
+  (with CRM 4.4.8) and cannot share a Redmine with `additionals`
+  ([#498](https://github.com/jztan/redmine-mcp-server/issues/498)).
+
+### Contributors
+- @sandrrero, requested Invoices and Finance support
+  ([#498](https://github.com/jztan/redmine-mcp-server/issues/498)).
+
+## [2.26.0] - 2026-12-12
+### Added
+- `REDMINE_MCP_FETCH_ALLOWED_HOSTS` limits the hosts the server downloads a
+  `source_url` from. Unset keeps today's behaviour (any public host). A
+  comma-separated list allows only those hostnames, matched exactly with case
+  ignored, on every redirect hop. `none` refuses `source_url`, and the error
+  names the sources the server does accept. A listed host must still resolve
+  to a public address unless `REDMINE_ALLOW_PRIVATE_FETCH_URLS` is set
+  ([#467](https://github.com/jztan/redmine-mcp-server/issues/467)).
+- With `REDMINE_TAGS_ENABLED=true`, `list_redmine_issues` accepts a `tags` key
+  in `filters` (`{"tags": "Backend"}`, `"Backend|Urgent"`, `"!*"`), the filter
+  the additional_tags plugin registers on `IssueQuery`. It was refused as an
+  unregistered key, so issues could be tagged but not listed by tag. With the
+  flag off it is still refused
+  ([#500](https://github.com/jztan/redmine-mcp-server/issues/500)).
+- `REDMINE_USER_AGENT` sets the `User-Agent` header on every request to
+  Redmine: the python-redmine client (tools and attachment downloads), the
+  per-user and trusted-header key checks, and the httpx calls (OAuth,
+  api-key-login, health probe, text-formatting detection). Some reverse
+  proxies and WAFs reject the default `python-requests` agent with a 403.
+  Unset keeps today's behaviour
+  ([#499](https://github.com/jztan/redmine-mcp-server/issues/499)).
+
+### Changed
+- The server no longer serves fastmcp listen streams. Clients on MCP protocol
+  2026-07-28 are no longer told it sends tool, prompt or resource list changes
+  or supports resource subscriptions, since it does neither, and
+  `subscriptions/listen` now answers method not found. Older-protocol clients
+  see no change. Extensions' `notify_*` calls do nothing
+  ([#487](https://github.com/jztan/redmine-mcp-server/issues/487)).
+- The fastmcp floor is now 4.2.6, the first release without authlib, and the
+  authlib security constraint it needed is gone
+  ([#487](https://github.com/jztan/redmine-mcp-server/issues/487)).
+- `create_upload_ticket` is listed only when the server has an HTTP address
+  a caller could send a file to (a non-empty `PUBLIC_HOST`, or a routable
+  `SERVER_HOST`). Over stdio, including a bare `mcp.run()` without
+  `REDMINE_MCP_TRANSPORT=stdio`, or over HTTP without such an address, it no
+  longer appears in `tools/list`, and the tools and errors that pointed at it
+  name `file_path` or inline content instead
+  ([#480](https://github.com/jztan/redmine-mcp-server/issues/480)).
+
+### Fixed
+- In the `oauth` and `oauth-proxy` modes, a client that requested no scopes
+  got only Redmine's default scopes (`view_project`, `search_project`,
+  `view_members`) and saw a handful of tools with no explanation.
+  `get_mcp_server_info` now returns a `scope_hint` for such a token, and an
+  `INSUFFICIENT_SCOPE` error carries the same sentence: request the scopes in
+  `scopes_supported`, then sign in again
+  ([#487](https://github.com/jztan/redmine-mcp-server/issues/487)).
+- An empty `PUBLIC_HOST=` (an env-file line with no value) made download and
+  upload URLs point at `http://:8000`. It now counts as unset, and
+  surrounding spaces are stripped
+  ([#480](https://github.com/jztan/redmine-mcp-server/issues/480)).
+
+### Contributors
+- @sergiomorillo, let `list_redmine_issues` filter by the additional_tags `tags` filter
+  ([#500](https://github.com/jztan/redmine-mcp-server/issues/500)).
+- @sergiomorillo, added `REDMINE_USER_AGENT` so the `User-Agent` sent to Redmine can be set
+  ([#499](https://github.com/jztan/redmine-mcp-server/issues/499)).
+- @EnesHasani, proposed letting operators restrict or turn off `source_url`
+  fetches
+  ([#467](https://github.com/jztan/redmine-mcp-server/issues/467)).
+- @mliebischer, reported that `create_upload_ticket` was offered where it
+  could not work
+  ([#480](https://github.com/jztan/redmine-mcp-server/issues/480)).
+
+## [2.25.0] - 2026-12-04
+### Added
+- No-delete mode: `REDMINE_MCP_DISABLE_DELETE=true` refuses deletes and
+  leaves reads, creates and updates working. It covers `delete_redmine_issue`,
+  `delete_redmine_news`, `delete_file`, the `delete` action of every
+  `manage_X` tool that has one, a `manage_issue_note` edit to blank text
+  (Redmine deletes a note whose text is cleared), and any write whose
+  arguments delete through Redmine itself: a non-empty `deleted_attachment_ids`
+  or a nested `_destroy`. Refusals carry
+  `code: "DELETE_DISABLED"`, `get_mcp_server_info` reports `delete_disabled`,
+  and `REDMINE_MCP_READ_ONLY` still wins when both are set. Extensions get
+  `ActionMode.DELETE`, `is_delete_disabled` and `DELETE_DISABLED_ERROR`
+  ([#485](https://github.com/jztan/redmine-mcp-server/issues/485)).
+
+### Fixed
+- `get_mcp_server_info` named the wrong user, or none, in the per-user auth
+  modes. Its `current_user` lookup used the server's own `REDMINE_API_KEY`
+  (or username and password), so in `legacy-per-user`, `oauth`,
+  `oauth-proxy` and `api-key-login` it came back `null`, or named the server
+  account when a stray key was set. It now asks Redmine through the same
+  client as every other tool call, so it names the caller ([#483](https://github.com/jztan/redmine-mcp-server/issues/483)).
+- `api-key-login` now lists `none` in the `token_endpoint_auth_methods_supported`
+  of its authorization-server metadata. Registration already accepted public
+  clients, but a client that checks the list first refused to register
+  as one ([#483](https://github.com/jztan/redmine-mcp-server/issues/483)).
+- Security: a token holding only `add_issue_notes` could change an issue's
+  description. `update_redmine_issue` treated a call whose `fields` held only
+  a note as a comment, even when `description_edits` or
+  `description_upload_id` rewrote the description in the same call. Those
+  calls now require `edit_issues`. In `api-key-login` mode, where the token
+  scope is the only limit below the user's Redmine role, this let a
+  comment-only client edit any issue the user could edit.
+- Security: making a note private now requires the `set_notes_private`
+  scope (`private_notes: true` on `update_redmine_issue`, or `private_notes`
+  on a `manage_issue_note` edit). It was left to Redmine, which in
+  `api-key-login` mode checks only the user's role.
+- Security: the attachment URL fetch now refuses every address that is not
+  globally routable, including 100.64.0.0/10 (carrier NAT and Tailscale) and
+  its IPv4-mapped form, which the private-address check let through.
+- A failed RedmineUP Agile lookup on an issue read is now logged as a warning
+  instead of being dropped silently. The agile fields are still left out, but
+  a 403 (for example an OAuth token without `view_agile_queries`) no longer
+  looks the same as an issue with no agile data ([#483](https://github.com/jztan/redmine-mcp-server/issues/483)).
+
+### Contributors
+- @leompxp, the idea for no-delete mode (`REDMINE_MCP_DISABLE_DELETE`), first
+  tried in their fork
+  ([#485](https://github.com/jztan/redmine-mcp-server/issues/485))
+- @HotWater-015, reported the `update_redmine_issue` scope bypass and the
+  100.64.0.0/10 gap in the attachment URL fetch, privately
+
+## [2.24.0] - 2026-11-28
+### Added
+- `trusted-header` auth mode, for servers behind an authenticating proxy that
+  already knows the user. The proxy names the user in a request header
+  (`REDMINE_TRUSTED_HEADER_NAME`, default `X-Forwarded-User`), and every
+  request runs as that Redmine user through one administrator API key and
+  `X-Redmine-Switch-User`, with that user's own permissions.
+  `REDMINE_TRUSTED_HEADER_MATCH=mail` names the user by email address instead
+  of login. Needs no OAuth on Redmine and no API key from users; see
+  [docs/trusted-header-auth.md](docs/trusted-header-auth.md)
+  ([#399](https://github.com/jztan/redmine-mcp-server/issues/399)).
+  `get_current_user` and the `current_user` of `get_mcp_server_info` name the
+  proxy's user, read from the same per-request lookup, and
+  `get_current_user(include_memberships=true)` is not available in this mode,
+  because the only endpoint that returns memberships also makes Redmine create
+  an API key for the user
+  ([#473](https://github.com/jztan/redmine-mcp-server/issues/473)).
+- `REDMINE_MCP_NOTIFY_BUDGET` switches on a warning for many notification
+  emails across issues. Twenty issues with one change each are twenty emails,
+  and no hint on a single tool can say so. With a budget set, the server
+  counts the notifications of each caller over the last
+  `REDMINE_MCP_NOTIFY_WINDOW_MIN` minutes (default 30), and from the budget on
+  the result of every further mailing call carries a note with the total and
+  the issues touched, as `notification_warning` in the result and in its
+  text. It warns only, no call is refused, and it is off by default ([#469](https://github.com/jztan/redmine-mcp-server/issues/469)).
+
+### Changed
+- The Docker image now runs Python 3.15 (was 3.13)
+  ([#464](https://github.com/jztan/redmine-mcp-server/pull/464)).
+
+### Fixed
+- Require fastmcp 4.2.4 or newer. Earlier versions let `oauth-proxy` mode
+  redeem one authorization code or refresh token twice under concurrent token
+  requests (GHSA-78c8-3jhx-5mg7)
+  ([#475](https://github.com/jztan/redmine-mcp-server/issues/475)).
+
+### Contributors
+- @EnesHasani, proposed and added the `trusted-header` auth mode
+  ([#399](https://github.com/jztan/redmine-mcp-server/issues/399),
+  [#414](https://github.com/jztan/redmine-mcp-server/pull/414))
+- @mliebischer, proposed and added the notification budget warning across
+  issues
+  ([#469](https://github.com/jztan/redmine-mcp-server/issues/469),
+  [#470](https://github.com/jztan/redmine-mcp-server/pull/470))
+- @oussamach15, worked through the security review of the `trusted-header`
+  auth mode ([#414](https://github.com/jztan/redmine-mcp-server/pull/414))
+
+## [2.23.0] - 2026-11-21
+### Added
+- Write tools that make Redmine send email now say so in their description, in
+  a short sentence that starts with `Email:`, for example on
+  `update_redmine_issue`: "Put every change to one issue (fields, status,
+  assignee, note) into one call: three calls send three emails". Redmine's
+  REST API has no flag to suppress notifications for a single request, so
+  fewer calls is the only lever, and a model that split one task into three
+  calls had no way to know it was sending three emails. `_notifications.py`
+  holds the per-tool table, next to the `TOOL_KINDS` table it mirrors, and an
+  anti-drift test makes every write tool declare an answer. Tools that mail
+  nobody, or only after an administrator has switched that notification on,
+  keep their description unchanged, and so do the plugin tools nobody has
+  checked yet. `docs/tool-reference.md` has the table
+  under "Notification Email"
+  ([#401](https://github.com/jztan/redmine-mcp-server/issues/401)).
+
+### Fixed
+- The lock now resolves a single `anyio` 4.16.0. It held a second pin, 4.9.0,
+  for emscripten on Python 3.12 and 3.13, which is affected by PYSEC-2026-4024
+  (process-pool workers can hang on undrained stderr). The server uses no
+  anyio process pools. Normal installs move from 4.14.2 to 4.16.0, and
+  `sniffio` drops out of the lock
+  ([#471](https://github.com/jztan/redmine-mcp-server/issues/471)).
+
+### Contributors
+- @mliebischer, proposed and added the `Email:` hints on write tools that make
+  Redmine send notification email
+  ([#401](https://github.com/jztan/redmine-mcp-server/issues/401),
+  [#468](https://github.com/jztan/redmine-mcp-server/pull/468))
+
+## [2.22.0] - 2026-11-14
+### Added
+- `REDMINE_CRM_NOTE_EDIT_SCOPES`, an opt-in flag for OAuth deployments on
+  CRM PRO 4.5.1 and later. 4.5.1 checks `edit_notes` (or `edit_own_notes` for
+  the author) when a note is edited, but the server did not advertise either
+  scope, so tokens could not hold them and `manage_crm_note(action="update")`
+  was denied for OAuth users. With the flag set, either CRM flag on and the
+  server not read-only, both scopes are advertised. It is opt-in because
+  earlier CRM versions do not define them, and Redmine fails OAuth consent
+  with `invalid_scope` for the whole list if one requested scope is unknown.
+  API-key and legacy auth were never affected. ([#450](https://github.com/jztan/redmine-mcp-server/issues/450))
+
+### Fixed
+- In OAuth mode, `manage_issue_note(action="edit")` now works for a user whose
+  role has only "Edit own notes" (`edit_own_issue_notes`). The server did not
+  request this scope, so Redmine refused the edit of the user's own note. The
+  server now advertises `edit_own_issue_notes`, and the scope check accepts it
+  as an alternative to `edit_issue_notes`. Redmine still checks that the note
+  belongs to the user. **OAuth deployments: before starting the upgraded
+  server, grant Edit own notes (`edit_own_issue_notes`) on the Redmine OAuth
+  application and have users re-authorize**, or new authorizations fail with
+  `invalid_scope` when the server advertises the default scope set.
+  Alternatively set `REDMINE_MCP_SCOPES` to a list that omits
+  `edit_own_issue_notes` until the application is ready.
+  ([#460](https://github.com/jztan/redmine-mcp-server/issues/460))
+
+### Security
+- `authlib` is now 1.9.5 or later, clearing GHSA-f3fg-34g9-v7jx,
+  GHSA-gp2m-377p-m4j3, GHSA-f7j6-p4qx-gq99 and GHSA-9qr6-8289-9j56. The
+  server does not import Authlib, and `fastmcp` uses none of the affected
+  code. The `fastmcp` floor rises to 4.1.7, which requires the patched
+  Authlib itself, so installs from PyPI get it too and not only the lock. The
+  lock moves to `fastmcp` 4.1.8 and `joserfc` 1.8.0
+  ([#458](https://github.com/jztan/redmine-mcp-server/issues/458)).
+- `dnspython` is now 2.9.2 or later, clearing CVE-2026-128089 (memory and CPU
+  exhaustion when parsing a crafted WKS record from a zone file). It comes in
+  through `email-validator`, and the server parses no zone files. PyPI
+  installs already resolved 2.9.2; this moves the lock.
+
+### Contributors
+- @mival, reported and fixed `manage_issue_note(action="edit")` failing
+  under OAuth for roles with only "Edit own notes"
+  ([#460](https://github.com/jztan/redmine-mcp-server/issues/460),
+  [#461](https://github.com/jztan/redmine-mcp-server/pull/461))
+
+## [2.21.0] - 2026-11-07
+### Added
+- `manage_order` lists and reads the orders of the RedmineUP Products plugin,
+  behind a new flag, `REDMINE_ORDERS_ENABLED`. It is read-only (`list`, `get`).
+  `list` filters by project, contact, status and search, pages with
+  `limit`/`offset` and always returns `{"orders": [...], "pagination": {...}}`;
+  like `manage_deal`, it returns only open orders unless `status_id` says
+  otherwise. `include` adds product lines, and on `get` comments and
+  attachments. Custom field values follow `manage_contact`: opt-in on `list`,
+  always on `get`. The flag is separate from `REDMINE_PRODUCTS_ENABLED`
+  because the plugin declares orders as their own project module with their
+  own permissions, and under OAuth it advertises `view_orders` and
+  `view_orders_list`, which the Redmine OAuth application must grant first. ([#443](https://github.com/jztan/redmine-mcp-server/issues/443))
+- The text-writing tools now tell the model which markup the Redmine server
+  renders (Textile, Markdown, CommonMark or none), so it stops writing, for
+  example, a Textile `# item` list that Markdown turns into headings. The
+  server reads the setting once from an issue page, or from the new
+  `REDMINE_TEXT_FORMATTING` variable; when it can't tell, the model is told
+  to write plain text. `get_mcp_server_info` reports it as `text_formatting`.
+  ([#440](https://github.com/jztan/redmine-mcp-server/issues/440))
+- Python 3.15 support: 3.15 is now in the CI test matrix and declared in the
+  package classifiers. The locked `rpds-py` moves from 0.27.1 to 2026.9.1 and
+  `pydantic` from 2.12.5 to 2.14.2 (`pydantic-core` 2.41.5 to 2.50.2), the
+  versions that install on 3.15.
+  ([#432](https://github.com/jztan/redmine-mcp-server/issues/432))
+- `manage_deal(action="list")` takes two new parameters:
+  - `contact_id` returns only the deals whose contact is that contact, through
+    the `contact_id` filter the CRM plugin's `DealQuery` registers, so it
+    combines with the other `list` filters, including the open-only `status_id`
+    default. `manage_contact(action="get", include="deals")` is not the same
+    read: it also returns the deals the contact is only related to, has no
+    filters or paging, and returns a reduced deal shape. The parameter already
+    existed for `create`.
+  - `offset` pages past the first 100 deals, which was as far as `list` could
+    read. The return value is still a bare list, so existing callers are
+    unaffected; a page shorter than `limit` is the last one. ([#442](https://github.com/jztan/redmine-mcp-server/issues/442))
+
+### Removed
+- Python 3.10 support: the minimum is now Python 3.11. Python 3.10 reached end
+  of life in October 2026, and the fix for CVE-2026-114605 in `dnspython` 2.9.0
+  needs Python 3.11. `dnspython` now has a `>=2.9.0` floor, and
+  `scripts/audit.sh` no longer ignores that CVE. The Docker image is unchanged
+  on Python 3.13. ([#428](https://github.com/jztan/redmine-mcp-server/issues/428))
+### Fixed
+- CRM PRO 4.5.1 compatibility ([#448](https://github.com/jztan/redmine-mcp-server/issues/448)):
+  - `list_contact_tags` failed with `NOT_FOUND` because 4.5.1 removed
+    `GET /contacts_tags.json`. When that endpoint answers 404, the tool now
+    collects the tag names from the contacts the user can see. The plugin
+    gives no tag id or color that way, so both come back as `null`.
+  - `manage_crm_note` permission hints: 4.5.1 checks the new `edit_notes`
+    (or `edit_own_notes`) permission for editing, while `delete_notes` only
+    covers deleting. The access-denied message for `update` now names the
+    edit permission, and the one for `delete` names only the delete
+    permission.
+- `manage_deal` now returns deal `custom_fields`. The CRM plugin renders them
+  on both `deals/index.api.rsb` and `deals/show.api.rsb`, but the serializer
+  dropped them, so a deal's custom field values could be written and never
+  read back. They follow `manage_contact`'s contract: `get` and `create`
+  return them always, while `list` returns `custom_fields: null` beside
+  `custom_fields_count` unless `include_custom_fields=True` asks for every
+  value or `custom_field_ids` names the ones wanted, since every deal custom
+  field is rendered on every row. ([#441](https://github.com/jztan/redmine-mcp-server/issues/441))
+- `import redmine_mcp_server.extensions` no longer crashes on Python 3.11, which
+  broke `REDMINE_MCP_EXTENSIONS` there since v2.17.0. CI now runs each matrix
+  job on the Python it names instead of 3.13.
+  ([#427](https://github.com/jztan/redmine-mcp-server/issues/427))
+- `send_helpdesk_email_reply` failed with `FORBIDDEN` under OAuth on Helpdesk
+  4.5, even for a user whose role grants "Send response", because tokens
+  obtained through discovery never included the permission.
+  `REDMINE_HELPDESK_ENABLED` now advertises `send_response` unless the server
+  is read-only. **Upgrade note:** an OAuth
+  application with a restricted scope list must grant `send_response` before
+  this upgrade, or narrow `REDMINE_MCP_SCOPES`, otherwise consent fails with
+  `invalid_scope`. Clients must re-authorize to get a token with the scope.
+  ([#431](https://github.com/jztan/redmine-mcp-server/issues/431))
+
+### Contributors
+- @slidonnici, reported `send_helpdesk_email_reply` failing under OAuth on
+  Helpdesk 4.5 and identified the missing `send_response` scope
+  ([#431](https://github.com/jztan/redmine-mcp-server/issues/431))
+- @mmahmed, reported and fixed `manage_deal` dropping deal custom fields
+  ([#441](https://github.com/jztan/redmine-mcp-server/issues/441),
+  [#444](https://github.com/jztan/redmine-mcp-server/pull/444)), added the
+  `contact_id` filter and `offset` to `manage_deal(action="list")`
+  ([#442](https://github.com/jztan/redmine-mcp-server/issues/442),
+  [#445](https://github.com/jztan/redmine-mcp-server/pull/445)), and added the
+  read-only `manage_order` tool for RedmineUP Products orders
+  ([#443](https://github.com/jztan/redmine-mcp-server/issues/443),
+  [#446](https://github.com/jztan/redmine-mcp-server/pull/446))
+
+## [2.20.0] - 2026-10-31
+### Added
+- `manage_helpdesk_ticket(action="create")` opens a RedmineUP Helpdesk ticket
+  for an existing contact in one call, instead of `create_redmine_issue`
+  followed by `set_contact`. The contact must already be linked to the
+  project and have an email address; the tool never creates a contact
+  and never emails the customer. Takes the issue's subject,
+  description, tracker, priority, assignee and custom fields, plus the
+  ticket's `source`, `cc_address` and `ticket_date`. Under OAuth it needs
+  `add_issues`, `view_contacts` and `edit_helpdesk_tickets`. Because
+  `create` is not idempotent, the tool's annotation drops `idempotentHint`
+  ([#395](https://github.com/jztan/redmine-mcp-server/issues/395)).
+
+### Fixed
+- Helpdesk 4.4.0 renamed "customer" to "contact" in its API, which broke two
+  things. `manage_helpdesk_ticket` always returned
+  `last_customer_response_at: null`, and `send_helpdesk_email_reply` on an
+  issue with no contact lost its "not a Helpdesk ticket" error. Both now work
+  on old and new plugin versions, and the result still uses the key
+  `last_customer_response_at`
+  ([#423](https://github.com/jztan/redmine-mcp-server/issues/423)).
+- `send_helpdesk_email_reply` told the caller to check that the plugin was
+  installed when replying to an unknown or invisible issue on Helpdesk 4.5.0,
+  which answers those with a 404. It now looks the issue up on a 404 and
+  reports the issue as not found. The tool docs now cover the `send_response`
+  permission 4.5.0 requires and the null contact `id` it can return
+  ([#425](https://github.com/jztan/redmine-mcp-server/issues/425)).
+- Raised the dependency floors to clear 16 advisories from the dependency
+  audit: `fastmcp` to `>=4.1.2` and `joserfc` to `>=1.7.6`, plus
+  `constraint-dependencies` entries for the transitive `authlib` (`>=1.9.1`),
+  `certifi` (`>=2026.10.18`) and `opentelemetry-api` (`>=1.45.1`). The lock
+  also moves `dnspython` to 2.9.1 on Python 3.11 and later. Python 3.10 stays
+  on `dnspython` 2.8.0 with CVE-2026-114605, because the fix needs Python 3.11.
+  `dnspython` only comes in through `email-validator`, which pydantic calls
+  with `check_deliverability=False`, so `scripts/audit.sh` ignores that CVE
+  until Python 3.10 support is dropped.
+
+### Contributors
+- @goizper requested the create action and documented the endpoint from the
+  plugin source ([#395](https://github.com/jztan/redmine-mcp-server/issues/395))
+
+## [2.19.0] - 2026-10-17
+### Added
+- `REDMINE_MCP_TRANSPORT=stdio` runs the server over stdin/stdout, so a
+  client that starts MCP servers itself (Claude Code, Claude Desktop, Codex
+  CLI, Kiro) can launch it directly, with no server to keep running and no
+  HTTP bridge. `legacy` mode only; the other modes authenticate each HTTP
+  request and refuse to start over stdio, as does any value other than
+  `http` or `stdio`. Under stdio, `get_redmine_attachment` always returns a
+  local `file_path` and `create_upload_ticket` declines, even with
+  `PUBLIC_HOST` set, because no HTTP server is there to serve the URL.
+  The default stays `http`
+  ([#400](https://github.com/jztan/redmine-mcp-server/issues/400)).
+- `redmine_mcp_server.extensions` exports `text_from_staged_upload` and
+  `read_staged`, so an extension tool can take an `upload_id` from
+  `create_upload_ticket` the way the built-in ones do. `text_from_staged_upload`
+  is what `description_upload_id`, `notes_upload_id` and `text_upload_id`
+  already read through: the file becomes the new text of a field, and bytes
+  that are not UTF-8 are refused with the field named. `read_staged` returns
+  the raw bytes and the uploaded filename, for a file that is attached rather
+  than read. Before, an extension had to import the private reader from
+  `tools.issues`, a name that can move in any release
+  ([#391](https://github.com/jztan/redmine-mcp-server/issues/391)).
+### Changed
+- `list_redmine_issues` now says what a call with no filter returns: the open
+  issues of every project the caller can see, 25 per call, each with its full
+  description. It used to name `project_id` as a filter and say nothing about
+  leaving it out, so a bare call made as a first probe read unrelated
+  projects' issues before finding the caller's own. Its Performance note, and
+  the same note on `search_redmine_issues`, no longer claim the default limit
+  keeps a response under 2000 tokens: descriptions alone can exceed that many
+  times over.
+- `list_project_issue_custom_fields` now tells the caller to leave
+  `tracker_id` out, instead of naming a condition the caller cannot check.
+  Redmine's project endpoint sends each field's id and name only, even to an
+  administrator, so the filter answers `TRACKER_BINDINGS_UNREADABLE` unless a
+  plugin adds the bindings. The parameter text and the error's hint also say
+  how to see which fields a tracker carries: read one of its issues in the
+  project with `get_redmine_issue`.
+### Fixed
+- `create_redmine_issue` and `update_redmine_issue` accept a custom field in
+  `fields` by id, as `cf_<id>`, beside the existing name form. That is how
+  Redmine spells a custom field in a query filter and how `unapplied_fields`
+  already names one, so callers wrote it into `fields`, where, being
+  snake_case, it passed through as a plugin attribute, Redmine ignored it, the
+  issue landed with the field blank, and the only trace was the key in
+  `unverified_fields`. The key is now resolved against the project's issue
+  custom fields the way a name is, and an id the project does not enable is
+  refused before anything is written, with the enabled fields and their ids
+  named. The id form also reaches a field whose name is ambiguous
+  ([#407](https://github.com/jztan/redmine-mcp-server/issues/407)).
+- An upload to the `upload_url` from `create_upload_ticket` failed with a
+  plain `404 Not Found` in `oauth`, `oauth-proxy` and `api-key-login` modes
+  when `REDMINE_MCP_BASE_URL` has a path. The URL points at
+  `/uploads/{id}` on the server's root, but those modes serve the route only
+  under the base URL's path. The route is now also served at the root, as
+  `/files/{id}` already was
+  ([#393](https://github.com/jztan/redmine-mcp-server/issues/393)).
+### Security
+- The lock now resolves `mcp` 2.3.0, through an `mcp>=2.2.0` floor in
+  `[tool.uv]` `constraint-dependencies`, clearing CVE-2026-59951 from the
+  dependency audit. The advisory covers stateful Streamable HTTP sessions;
+  this server runs `stateless_http=True`, so it was not exposed. The floor
+  applies to the lock only: fresh installs already get `mcp` 2.2.0 or later,
+  and an existing environment can update with `pip install -U mcp`
+  ([#411](https://github.com/jztan/redmine-mcp-server/issues/411)).
+- A file staged with `create_upload_ticket` can now be read back only by the
+  caller who created the ticket. Before, any authenticated caller who knew
+  the `upload_id` could attach it, or read it as the text of a
+  `description_upload_id`, `notes_upload_id` or `text_upload_id`, and the id
+  is the path of the `upload_url`, so it sits in every proxy access log the
+  upload passed through. Anyone else now gets the same "No staged upload"
+  error an id that was never issued gets, ahead of the messages that would
+  say the slot is pending or expired. The same file could also be read with
+  `file_path`, since `ATTACHMENTS_DIR` is an upload root; a staged upload's
+  files and records there now answer `file_path` as a missing file does,
+  while downloaded attachments still attach by path. The caller is the
+  Redmine user bound to the session in `api-key-login`, the introspection
+  `sub` in `oauth` and `oauth-proxy`, and a SHA-256 digest of the
+  `X-Redmine-API-Key` in `legacy-per-user`; `legacy` mode, with one identity
+  for everyone, is unchanged. In the other modes, a ticket whose caller
+  cannot be identified is refused with an error that says what to do,
+  rather than created unbound. Redmine's Doorkeeper sends no `sub` by
+  default, so the OAuth modes then ask with one `GET /users/current.json`
+  per ticket and per staged read; [OAuth setup](docs/oauth-setup.md) has the
+  short Doorkeeper change that avoids it. `POST /uploads/{upload_id}` stays
+  authorised by the ticket alone, and the answer of `create_upload_ticket`
+  is unchanged. `extensions.text_from_staged_upload` and `read_staged` take
+  the caller as `owner=`, and `resolve_staged_upload_owner` is exported to
+  work it out. An extension that keeps calling either reader without
+  `owner=` now gets "No staged upload" for every slot outside `legacy` mode,
+  until it passes the caller
+  ([#404](https://github.com/jztan/redmine-mcp-server/issues/404)).
+
+### Contributors
+- @mliebischer, proposed and added `REDMINE_MCP_TRANSPORT=stdio`, so clients
+  that start MCP servers themselves can run this one without an HTTP bridge
+  ([#400](https://github.com/jztan/redmine-mcp-server/issues/400),
+  [#409](https://github.com/jztan/redmine-mcp-server/pull/409))
+- @mmahmed, reported and fixed the upload route that answered 404 under a
+  `REDMINE_MCP_BASE_URL` path, staged uploads readable by any caller who knew
+  the `upload_id`, and `cf_<id>` keys in `fields` that Redmine dropped;
+  proposed and added the staged-upload readers in `extensions`; and clarified
+  the `tracker_id` guidance on `list_project_issue_custom_fields` and what
+  `list_redmine_issues` returns with no filter
+  ([#391](https://github.com/jztan/redmine-mcp-server/issues/391),
+  [#392](https://github.com/jztan/redmine-mcp-server/pull/392),
+  [#393](https://github.com/jztan/redmine-mcp-server/issues/393),
+  [#394](https://github.com/jztan/redmine-mcp-server/pull/394),
+  [#404](https://github.com/jztan/redmine-mcp-server/issues/404),
+  [#405](https://github.com/jztan/redmine-mcp-server/pull/405),
+  [#406](https://github.com/jztan/redmine-mcp-server/pull/406),
+  [#407](https://github.com/jztan/redmine-mcp-server/issues/407),
+  [#408](https://github.com/jztan/redmine-mcp-server/pull/408),
+  [#410](https://github.com/jztan/redmine-mcp-server/pull/410))
 
 ## [2.18.1] - 2026-10-06
 ### Security
@@ -2318,6 +2822,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Comprehensive authentication support (username/password and API key)
 - Docker containerization support
 
+[2.26.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.26.0
+[2.25.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.25.0
+[2.24.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.24.0
+[2.23.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.23.0
+[2.22.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.22.0
+[2.21.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.21.0
+[2.20.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.20.0
+[2.19.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.19.0
 [2.18.1]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.18.1
 [2.18.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.18.0
 [2.17.0]: https://github.com/jztan/redmine-mcp-server/releases/tag/v2.17.0

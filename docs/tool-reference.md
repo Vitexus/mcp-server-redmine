@@ -17,7 +17,11 @@ listed:
 |---|---|---|
 | `REDMINE_AGILE_ENABLED` | RedmineUP Agile (Light) | 1.6.13 |
 | `REDMINE_CRM_ENABLED`, `REDMINE_DEALS_ENABLED` | RedmineUP CRM PRO | 4.4.7 |
+| `REDMINE_CRM_NOTE_EDIT_SCOPES` | RedmineUP CRM PRO | 4.5.1 (scope names) |
 | `REDMINE_PRODUCTS_ENABLED` | RedmineUP Products | 2.2.9 |
+| `REDMINE_ORDERS_ENABLED` | RedmineUP Products | 2.2.7 |
+| `REDMINE_INVOICES_ENABLED` | RedmineUP Invoices PRO | 4.4.2 |
+| `REDMINE_FINANCE_ENABLED` | RedmineUP Finance PRO | 2.2.0 |
 | `REDMINE_TAGS_ENABLED` | AlphaNodes additional_tags | 4.4.0 |
 | (wiki macro) | redmine_drawio | 1.5.5 |
 
@@ -70,6 +74,7 @@ Codes returned for a failed Redmine request:
 | `PROTOCOL_MISMATCH` | `REDMINE_URL` uses the wrong scheme (`http` vs `https`) |
 | `VERSION_MISMATCH` | The feature needs a newer Redmine or plugin version |
 | `READ_ONLY` | A write was refused because `REDMINE_MCP_READ_ONLY=true` |
+| `DELETE_DISABLED` | A delete was refused because `REDMINE_MCP_DISABLE_DELETE=true` |
 | `UNKNOWN_ERROR` | Anything else, including a tool error that set no code of its own |
 
 Codes returned before a request is made:
@@ -83,6 +88,53 @@ Codes returned before a request is made:
 Some tools return their own codes, such as `CONFIRMATION_REQUIRED`,
 `CHILDREN_PRESENT` or `UPDATE_UNCONFIRMED`; each is documented with its tool
 below.
+
+## Notification Email
+
+Redmine sends an email after every successful change to an issue, and its
+REST API has no flag to suppress that for a single request. The tools that
+cause such mail say so in their description, in a short sentence that starts
+with `Email:`, so the model can put all changes to one issue into one call.
+
+| Tool | Email |
+|---|---|
+| `create_redmine_issue`, `update_redmine_issue`, `copy_issue` | yes, and a subtask also mails its parent issue |
+| `delete_redmine_issue` | only for a subtask, to its parent issue |
+| `manage_issue_relation` (`create`, `delete`) | yes, on both issues |
+| `create_checklist_item`, `update_checklist_item` | yes, when the RedmineUP Checklists setting that writes checklist changes to the issue history is on |
+| `send_helpdesk_email_reply` | yes, to the ticket's customer |
+| `manage_finance_operation` (`create`, `update`) | only when an administrator has switched on the Finance event `finance_account_updated` in Redmine |
+| `manage_invoice`, `manage_invoice_payment`, `manage_finance_account` | no mail found in the plugin's CRUD code, not tested live |
+| `manage_redmine_wiki_page` (`create`, `update`), `manage_redmine_news` (`create`), `upload_file` | only when an administrator has switched on that notification in Redmine, so no sentence in the description |
+| All other write tools of Redmine itself | no |
+| `manage_document` (DMSF), `manage_helpdesk_ticket`, and the CRM and Products tools | not checked yet |
+
+Who gets the mail depends on the notification settings in Redmine and on each
+user's own setting, which the REST API does not show. The table lives in
+`src/redmine_mcp_server/_notifications.py`.
+
+**Budget across issues.** The sentence helps with several calls on one issue,
+not with one change each on twenty issues. Set `REDMINE_MCP_NOTIFY_BUDGET` to
+a number, for example `10`, and the server counts the notifications of each
+caller over the last `REDMINE_MCP_NOTIFY_WINDOW_MIN` minutes (default 30).
+From that number on, the result of every further mailing call carries a note,
+as `notification_warning` in the result and in its text:
+
+```
+Email: 12 notifications may have been sent in the last 30 minutes, across 9 issues (#101, #102, ...). Check with the user before changing more.
+```
+
+It warns only, no call is refused, and it is off by default. The count is an
+estimate: a relation counts twice, a subtask once more for its parent, and
+the server cannot see whether Redmine or a plugin muted the mail. It is kept
+in memory and starts again after a restart.
+
+Who a caller is depends on the auth mode. In `legacy` mode all clients of one
+server share one count, because they are all the one configured account. In
+the OAuth modes it is the Redmine user behind the token. If the token does
+not name that user, the server asks Redmine after each mailing call
+(`GET /users/current.json`). If that lookup fails, the call is not counted,
+and the server logs that once.
 
 ## Security Best Practices
 
@@ -271,9 +323,59 @@ instead of executing (write actions only — read actions within the same tool s
 - `manage_deal_category`: `create`, `update`, `delete` blocked; `list` allowed (also requires `REDMINE_DEALS_ENABLED=true`)
 - `manage_crm_note`: `create`, `update`, `delete` blocked; `get` allowed (also requires `REDMINE_CRM_ENABLED=true` or `REDMINE_DEALS_ENABLED=true`)
 - `manage_document` — `create`, `update` blocked; `list`, `get` allowed (also requires `REDMINE_DMSF_ENABLED=true`)
-- `manage_helpdesk_ticket`: `set_contact` blocked; `get` allowed (also requires `REDMINE_HELPDESK_TICKETS_ENABLED=true`)
+- `manage_helpdesk_ticket`: `set_contact`, `create` blocked; `get` allowed (also requires `REDMINE_HELPDESK_TICKETS_ENABLED=true`)
+- `manage_invoice`, `manage_finance_account`, `manage_finance_operation`: `create`, `update`, `delete` blocked; `list`, `get` allowed (also require `REDMINE_INVOICES_ENABLED=true` or `REDMINE_FINANCE_ENABLED=true`). `manage_invoice_payment`: `create`, `delete` blocked; `list`, `get` allowed
 
-All read tools (`get_redmine_issue`, `list_redmine_issues`, `list_redmine_projects`, etc.) continue to work normally. The admin-gated `cleanup_attachment_files` tool (when registered via `REDMINE_MCP_EXPOSE_ADMIN_TOOLS=true`) is also unaffected — it performs local filesystem cleanup, not Redmine mutations.
+All read tools (`get_redmine_issue`, `list_redmine_issues`, `list_redmine_projects`, etc.) continue to work normally. `manage_order` has only read actions (`list`, `get`), so read-only mode leaves it untouched. The admin-gated `cleanup_attachment_files` tool (when registered via `REDMINE_MCP_EXPOSE_ADMIN_TOOLS=true`) is also unaffected — it performs local filesystem cleanup, not Redmine mutations.
+
+### No-Delete Mode
+
+Block only deletes, leaving reads, creates and updates working, by setting the
+`REDMINE_MCP_DISABLE_DELETE` environment variable:
+
+```bash
+# In .env file
+REDMINE_MCP_DISABLE_DELETE=true
+```
+
+When enabled, these return an error with `code: "DELETE_DISABLED"` instead of
+executing:
+
+**Delete tools:**
+- `delete_redmine_issue`
+- `delete_redmine_news`
+- `delete_file`
+
+**The `delete` action only** (every other action of the tool still works):
+- `manage_redmine_wiki_page`
+- `manage_redmine_version`
+- `manage_issue_category`
+- `manage_issue_relation`
+- `manage_contact` (also requires `REDMINE_CRM_ENABLED=true`)
+- `manage_deal`, `manage_deal_category` (also require `REDMINE_DEALS_ENABLED=true`)
+- `manage_crm_note` (also requires `REDMINE_CRM_ENABLED=true` or `REDMINE_DEALS_ENABLED=true`)
+
+**`manage_issue_note` `edit` to blank text:** Redmine deletes a note whose text
+is cleared when the note carries no field changes, so an edit that would leave
+it empty (including a `notes_edits` patch that removes all of it) is refused
+too.
+
+**Writes that delete:** any tool call whose arguments carry a non-empty
+`deleted_attachment_ids` (an issue update deletes those attachments) or a
+truthy `_destroy` inside a nested `*_attributes` payload (checklist items, a
+contact's address, or whatever a plugin accepts) is refused before it reaches
+Redmine. The hint names the offending keys; leave them out to make the rest of
+the change. Only argument keys are checked, never text.
+
+Not blocked: `remove` on `manage_issue_watcher` and `manage_project_member`, and
+`remove_from_project` on `manage_contact`. They undo a link rather than destroy
+a record, and the matching add restores it. `cleanup_attachment_files` is not
+blocked either, since it only removes this server's own expired download copies.
+
+`REDMINE_MCP_READ_ONLY` covers every write, deletes included, so with both set a
+delete returns `READ_ONLY`. `get_mcp_server_info` reports the setting as
+`delete_disabled`. Like read-only mode, this refuses at call time and leaves the
+tools listed; use the [tool allow list](#tool-allow-list) to hide a tool.
 
 ### Tool Allow List
 
@@ -547,7 +649,7 @@ List the ids and names of the issue custom fields enabled for a project.
 
 **Parameters:**
 - `project_id` (integer or string, required): Project ID (numeric) or identifier (string)
-- `tracker_id` (integer, optional): Restrict output to fields applicable to the given tracker ID. Requires readable tracker bindings, which stock Redmine does not provide -- see below
+- `tracker_id` (integer, optional): Leave it out. Redmine's project endpoint sends each field's id and name only, even to an administrator, so unless a plugin adds `trackers` to every field there is nothing to filter on and the call answers `TRACKER_BINDINGS_UNREADABLE` rather than an unfiltered list -- see below. To see which of the project's fields a tracker carries, read one of its issues in this project with `get_redmine_issue` (`list_redmine_issues` with `tracker_id` finds one): its `custom_fields` are those fields, less any the caller may not see
 
 **Returns:** List of custom field metadata dictionaries. `[]` means the project enables no issue custom fields.
 
@@ -580,7 +682,7 @@ The keys are kept rather than dropped so the response shape is stable across dep
 list_project_issue_custom_fields(project_id="pipeline", tracker_id=5)
 ```
 
-Against a stock Redmine this returns an `error` with `code: "TRACKER_BINDINGS_UNREADABLE"` and a `hint`, because tracker bindings are part of the admin-only definition and the filter cannot be applied. It previously returned every field in the project, which a caller had no way to distinguish from a filtered list. Omit `tracker_id` to list every field enabled for the project.
+Against a stock Redmine this returns an `error` with `code: "TRACKER_BINDINGS_UNREADABLE"` and a `hint`, even for an administrator: the include carries no tracker bindings (see above), so the filter cannot be applied. It previously returned every field in the project, which a caller had no way to distinguish from a filtered list. Omit `tracker_id` to list every field enabled for the project.
 
 The `error` describes what this particular response carried rather than asserting what Redmine always does, since bindings *are* readable on a payload that includes them; the standing Redmine explanation is in the `hint`.
 
@@ -588,8 +690,8 @@ The `error` describes what this particular response carried rather than assertin
 
 When a create or update rejects with that error, the response envelope is augmented with `missing_required_fields` (parsed names) and a `hint` that lists the three recovery paths:
 
-1. **Name-keyed shortcut** — pass the rejected field by name directly: `fields={"Department": "Engineering"}` on either `create_redmine_issue` or `update_redmine_issue`. The tool resolves the name to a `custom_fields` id automatically. Ambiguous names (two fields normalized identically) raise.
-2. **Explicit id form** — `extra_fields={"custom_fields": [{"id": N, "value": "..."}]}` with `N` from this tool. Use when the name is ambiguous or the value type is awkward (multi-value, complex serializations).
+1. **Name-keyed shortcut** — pass the rejected field by name directly: `fields={"Department": "Engineering"}` on either `create_redmine_issue` or `update_redmine_issue`, or by id as `fields={"cf_N": "Engineering"}` with `N` from this tool. The tool resolves either to a `custom_fields` id automatically. Ambiguous names (two fields normalized identically) raise; the `cf_N` form still reaches such a field.
+2. **Explicit id form** — `extra_fields={"custom_fields": [{"id": N, "value": "..."}]}` with `N` from this tool. Use when the value type is awkward (multi-value, complex serializations).
 3. **Autofill** -- set `REDMINE_AUTOFILL_REQUIRED_CUSTOM_FIELDS=true` to have the server retry once with values from each field's `default_value` or the `REDMINE_REQUIRED_CUSTOM_FIELD_DEFAULTS` env map. Against a stock Redmine only the env map can supply a value: `default_value` is not in the include the server reads.
 
 ---
@@ -1076,8 +1178,10 @@ get_redmine_issue(
 
 List Redmine issues with flexible filtering and pagination support. A general-purpose tool for listing issues from Redmine. Supports filtering by project, status, assignee, tracker, priority, and any other Redmine issue filter.
 
+A call with no filter returns the open issues of every project the caller can see, 25 per call, each with its full description. Scope a read with `project_id` or another filter, and pass `fields` when descriptions are not needed.
+
 **Parameters:**
-- `project_id` (integer or string, optional): Filter by project (numeric ID or string identifier)
+- `project_id` (integer or string, optional): Filter by project (numeric ID or string identifier). Omitted, the read spans every project the caller can see
 - `status_id` (integer, optional): Filter by status ID
 - `tracker_id` (integer, optional): Filter by tracker ID
 - `assigned_to_id` (integer or string, optional): Filter by assignee. Use a numeric user ID or the special value `'me'` to retrieve issues assigned to the currently authenticated user. Note that `'me'` resolves to the owner of the configured `REDMINE_API_KEY`, which may be a shared or robot account rather than the human operator. If results come back unexpectedly empty, call [`get_mcp_server_info`](#get_mcp_server_info) to confirm who `'me'` maps to.
@@ -1277,7 +1381,7 @@ Creates a new issue in the specified project. Blocked when `REDMINE_MCP_READ_ONL
 - `project_id` (integer, required): Target project ID
 - `subject` (string, required): Issue subject/title
 - `description` (string, optional): Issue description. Default: `""`. Mutually exclusive with `description_upload_id`.
-- `description_upload_id` (string, optional): Take the whole description from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8. **The way to open an issue with a long description.**
+- `description_upload_id` (string, optional): Take the whole description from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8. When `create_upload_ticket` is listed, the way to open an issue with a long description.
 - `fields` (object|string, optional): Additional Redmine fields as:
   - an object (`{"priority_id": 3, "tracker_id": 1}`), or
   - a serialized JSON object string (for MCP clients that pass string payloads)
@@ -1288,7 +1392,7 @@ Creates a new issue in the specified project. Blocked when `REDMINE_MCP_READ_ONL
   - Exactly ONE source key:
     - `content_base64` (string): Raw file bytes encoded as base64. `filename` is required when using this source.
     - `source_url` (string): HTTP(S) URL the server fetches. Filename is derived from the URL or `Content-Disposition` if omitted.
-    - `upload_id` (string): A file staged with `create_upload_ticket`. **The way to send a file that lives on the caller's own machine** — the caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with.
+    - `upload_id` (string): A file staged with `create_upload_ticket`, when it is listed: then the way to send a file that lives on the caller's own machine. The caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with. Only the caller who created the ticket can name it here; to anyone else it reads as an unknown id.
     - `file_path` (string): Absolute path to a file already on the server. Must be inside `ATTACHMENTS_DIR` or a directory listed in `REDMINE_MCP_UPLOAD_FILE_ROOTS`. Filename is derived from the path if omitted. The path is resolved on the server's own filesystem. Where the server runs on the caller's machine that includes the caller's own files, and this source costs no tokens; over HTTP the two are different hosts, and no value of `REDMINE_MCP_UPLOAD_FILE_ROOTS` can bridge the gap — such a file travels as `content_base64` or `source_url`, neither of which needs roots configured.
   - `filename` (string, optional): Name the attachment will have in Redmine. Required for `content_base64`; derived for other sources when omitted.
   - `sha256` (string, optional) / `size_bytes` (integer, optional): what the caller meant to send. Checked after the content is resolved and before anything reaches Redmine; a mismatch refuses the whole call. Worth passing with `content_base64`, whose payload is written out by the model and can arrive mangled.
@@ -1311,9 +1415,9 @@ create_redmine_issue(
 - `attachments` (list): Metadata for each attached file (id, filename, filesize, content_url, etc.).
 - `journal_id` (integer or null): ID of the journal entry the attachments were placed on, or null when no journal note accompanies the upload (i.e. when no `notes` is provided).
 
-**Name-keyed custom fields (#123):** `fields` accepts custom-field *names* directly. The tool resolves the name to a `custom_fields` entry via `list_project_issue_custom_fields` and rewrites the payload before sending it to Redmine. Ambiguous names (two custom fields that normalize to the same name) raise with an explicit error pointing at the id form. A key that was meant as a name but matches no custom field is refused with the closest match and the project's field names, and nothing is written: that is any key with spaces or capitals, and any snake_case key within a typo of a field name. Other snake_case keys are passed through untouched, so plugin attributes such as `agile_data_attributes` still reach Redmine. Redmine ignores a key it does not know without an error, so the response lists every passed-through key in `unverified_fields` (#380): the server sent it but cannot tell whether Redmine applied it. `project_id`, `lock_version`, `custom_field_values` and keys registered by an [extension](extensions.md) are not listed, and the key is omitted when there is nothing to report.
+**Name-keyed custom fields (#123):** `fields` accepts custom-field *names* directly. The tool resolves the name to a `custom_fields` entry via `list_project_issue_custom_fields` and rewrites the payload before sending it to Redmine. Ambiguous names (two custom fields that normalize to the same name) raise with an explicit error pointing at the id form. A key that was meant as a name but matches no custom field is refused with the closest match and the project's field names, and nothing is written: that is any key with spaces or capitals, and any snake_case key within a typo of a field name. **A `cf_<id>` key** names a custom field by id, the spelling Redmine uses in a query filter and `unapplied_fields` uses in its report, and is resolved against the same project fields: `{"cf_2": "Sales"}` becomes `custom_fields: [{"id": 2, "value": "Sales"}]`, `possible_values` are checked as for a name, and an id the project does not enable is refused with the enabled fields and their ids named, nothing written. It also reaches a field whose name is ambiguous. Before, such a key was snake_case and so passed through to Redmine, which ignored it; the issue landed with the field blank and the only trace was the key in `unverified_fields`. Other snake_case keys are passed through untouched, so plugin attributes such as `agile_data_attributes` still reach Redmine. Redmine ignores a key it does not know without an error, so the response lists every passed-through key in `unverified_fields` (#380): the server sent it but cannot tell whether Redmine applied it. `project_id`, `lock_version`, `custom_field_values` and keys registered by an [extension](extensions.md) are not listed, and the key is omitted when there is nothing to report.
 
-Resolving a name reads `GET /projects/{id}.json?include=issue_custom_fields`, which needs the View project permission (OAuth scope `view_project`); `update_redmine_issue` first reads the issue to find its project, which needs View issues (`view_issues`). Neither is in the tools' scope entries, because only a name-keyed payload makes the read. If the read is denied, or Redmine's response leaves `issue_custom_fields` out (Redmine 6.1.4 and 7.0.1 leave it out for a caller without View issues on the project; earlier releases always send it), the tool returns an `error` and writes nothing, rather than sending the name on as a key Redmine ignores. The id form below needs no lookup.
+Resolving a name reads `GET /projects/{id}.json?include=issue_custom_fields`, which needs the View project permission (OAuth scope `view_project`); `update_redmine_issue` first reads the issue to find its project, which needs View issues (`view_issues`). Neither is in the tools' scope entries, because only a payload keyed by name or `cf_<id>` makes the read. If the read is denied, or Redmine's response leaves `issue_custom_fields` out (Redmine 6.1.4 and 7.0.1 leave it out for a caller without View issues on the project; earlier releases always send it), the tool returns an `error` and writes nothing, rather than sending the name on as a key Redmine ignores. The `custom_fields` id form below needs no lookup.
 
 ```python
 # Name-keyed -- the tool resolves "Department" to its custom_field id
@@ -1399,7 +1503,7 @@ Updates an existing issue with the provided fields. Blocked when `REDMINE_MCP_RE
   - Exactly ONE source key:
     - `content_base64` (string): Raw file bytes encoded as base64. `filename` is required when using this source.
     - `source_url` (string): HTTP(S) URL the server fetches. Filename is derived from the URL or `Content-Disposition` if omitted.
-    - `upload_id` (string): A file staged with `create_upload_ticket`. **The way to send a file that lives on the caller's own machine** — the caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with.
+    - `upload_id` (string): A file staged with `create_upload_ticket`, when it is listed: then the way to send a file that lives on the caller's own machine. The caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with. Only the caller who created the ticket can name it here; to anyone else it reads as an unknown id.
     - `file_path` (string): Absolute path to a file already on the server. Must be inside `ATTACHMENTS_DIR` or a directory listed in `REDMINE_MCP_UPLOAD_FILE_ROOTS`. Filename is derived from the path if omitted. The path is resolved on the server's own filesystem. Where the server runs on the caller's machine that includes the caller's own files, and this source costs no tokens; over HTTP the two are different hosts, and no value of `REDMINE_MCP_UPLOAD_FILE_ROOTS` can bridge the gap — such a file travels as `content_base64` or `source_url`, neither of which needs roots configured.
   - `filename` (string, optional): Name the attachment will have in Redmine. Required for `content_base64`; derived for other sources when omitted.
   - `sha256` (string, optional) / `size_bytes` (integer, optional): what the caller meant to send. Checked after the content is resolved and before anything reaches Redmine; a mismatch refuses the whole call. Worth passing with `content_base64`, whose payload is written out by the model and can arrive mangled.
@@ -1442,7 +1546,7 @@ A failed edit is reported with the index of the pair that failed and leaves the 
 `unverified_fields` (list of strings): the `fields` keys sent to Redmine as top-level attributes that the server cannot check, as on `create_redmine_issue` (#380). A snake_case key that is not a standard issue key or a custom field name, such as a plugin attribute, is passed through, and Redmine ignores one it does not know without an error. The call still succeeds; this names what was sent on trust. Omitted when empty.
 
 **Note:** You can use either `status_id` or `status_name` in fields. When `status_name` is provided, the tool automatically resolves the corresponding status ID. A `status_name` that matches no status is refused before anything is written, naming the statuses that exist.
-You can also update custom fields by name (for example `{"size": "S"}`) and the tool will resolve them to Redmine `custom_fields` entries using project custom-field metadata. A name that matches no field is refused rather than dropped (see `create_redmine_issue`). You can still pass explicit `custom_fields` with field IDs.
+You can also update custom fields by name (for example `{"size": "S"}`) or by id as `cf_<id>` (for example `{"cf_7": "S"}`), and the tool will resolve them to Redmine `custom_fields` entries using project custom-field metadata. A name that matches no field, or an id the project does not enable, is refused rather than dropped (see `create_redmine_issue`). You can still pass explicit `custom_fields` with field IDs.
 
 When `REDMINE_AGILE_ENABLED=true`, you can also set RedmineUP Agile fields, written via the Agile plugin endpoint:
 
@@ -1544,7 +1648,7 @@ update_redmine_issue(
 
 ### `delete_redmine_issue`
 
-Hard-delete an issue via `DELETE /issues/{id}.json`. Blocked when `REDMINE_MCP_READ_ONLY=true`.
+Hard-delete an issue via `DELETE /issues/{id}.json`. Blocked when `REDMINE_MCP_READ_ONLY=true` or `REDMINE_MCP_DISABLE_DELETE=true`.
 
 Issue deletion in Redmine is **irreversible** and cascades to subtasks, journals (comments), attachments, time entries, and inbound relations from issues that referenced this one. To prevent accidental destruction, the tool refuses unless `confirm_delete=True`, and refuses *again* when the issue has subtasks unless `confirm_delete_with_children=True` is also passed.
 
@@ -1697,7 +1801,7 @@ manage_issue_relation(action="delete", relation_id=42)
 ```
 
 **Notes:**
-- `list` is allowed in read-only mode; `create` and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`.
+- `list` is allowed in read-only mode; `create` and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`. `delete` alone is also blocked when `REDMINE_MCP_DISABLE_DELETE=true`.
 
 ---
 
@@ -1753,7 +1857,7 @@ Edit text or toggle privacy of a Redmine journal entry (issue note). `get_privat
 - `action` (string, required): Allowed: `edit`, `set_private`
 - `journal_id` (integer, required): ID of the journal entry (from `get_redmine_issue` with `include_journals=true`). Each journal in that response also carries `notes_sha256`, the digest of its raw notes, for `notes_expected_sha256`
 - `notes` (string): New notes text (may be empty to clear). For `action="edit"`, one of `notes` or `notes_upload_id` is required and they are mutually exclusive
-- `notes_upload_id` (string, optional): Take the new note from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8. **Prefer this for a long note** — the text goes from disk to the server instead of being written out into the tool argument, which is slow for a long one and drops characters. The response then carries `notes_length` and `notes_sha256` instead of the note itself, since echoing it back would put the whole thing in the conversation anyway
+- `notes_upload_id` (string, optional): Take the new note from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8. When `create_upload_ticket` is listed, **prefer this for a long note**: the text goes from disk to the server instead of being written out into the tool argument, which is slow for a long one and drops characters. The response then carries `notes_length` and `notes_sha256` instead of the note itself, since echoing it back would put the whole thing in the conversation anyway
 - `notes_edits` (list, optional): Change part of a long note in place: `{find, replace}` pairs applied in order on the server. Each `find` must occur **exactly once** in the note as it stands after the preceding edits; zero matches or several refuse the whole call and write nothing. **Requires `issue_id`.** Mutually exclusive with `notes` and `notes_upload_id`
 - `notes_expected_sha256` (string, optional): the digest the note had when it was read. **Echo back the `notes_sha256` each journal carries** — do not hash the `notes` you read, they are wrapped in boundary tags whose id changes per call. Checked before any edit; a mismatch refuses the call rather than overwriting whatever changed in between
 - `issue_id` (integer, optional): the issue the journal belongs to. **Required with `notes_edits` and ignored otherwise** — patching reads the note first, and Redmine offers no endpoint for a single journal, so it can only be read through its issue. A `journal_id` that is not among that issue's visible journals is refused and nothing is written
@@ -1833,7 +1937,7 @@ manage_issue_category(action="delete", category_id=3, reassign_to_id=7)
 ```
 
 **Notes:**
-- `list` works in read-only mode; `create`, `update`, and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`.
+- `list` works in read-only mode; `create`, `update`, and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`. `delete` alone is also blocked when `REDMINE_MCP_DISABLE_DELETE=true`.
 - `update` requires at least one of `name` or `assigned_to_id`.
 
 ---
@@ -2378,7 +2482,7 @@ List, get, create, update, delete, or rename a Redmine wiki page. Replaces `list
 - `redirect_existing_links` (boolean, optional): When `true` (default), `rename` creates a `WikiRedirect` from the old title to the new title
 - `uploads` (list, optional): Files to attach to the page on `create` and `update`. Requires the `edit_wiki_pages` permission on the project. Maximum 10 items. Each item is an object with:
   - Exactly ONE source key:
-    - `upload_id` (string): A file staged with `create_upload_ticket`. **The way to send a file that lives on the caller's own machine** — the caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with.
+    - `upload_id` (string): A file staged with `create_upload_ticket`, when it is listed: then the way to send a file that lives on the caller's own machine. The caller POSTs the bytes to the ticket's `upload_url` in one request, so they go from disk to the server directly and are never written into a tool argument. Filename defaults to the one the ticket was created with. Only the caller who created the ticket can name it here; to anyone else it reads as an unknown id.
     - `source_url` (string): HTTP(S) URL the server fetches. Filename is derived from the URL or `Content-Disposition` if omitted.
     - `content_base64` (string): Raw file bytes encoded as base64. `filename` is required when using this source. For small content the caller **generated**, not for a file on disk: the payload is written out character by character by the model and a long one does not reliably survive that. Pass `sha256` with it.
     - `file_path` (string): Absolute path to a file already on the server. Must be inside `ATTACHMENTS_DIR` or a directory listed in `REDMINE_MCP_UPLOAD_FILE_ROOTS`. Filename is derived from the path if omitted. The path is resolved on the server's own filesystem, so it reaches the caller's own files only where the server runs on the caller's machine; against a server on a different host it cannot, whatever the roots are set to.
@@ -2388,7 +2492,7 @@ List, get, create, update, delete, or rename a Redmine wiki page. Replaces `list
   - `description` (string, optional): Human-readable description for the attachment.
 - `expected_version` (integer, optional): The `version` the page had when the caller read it, for an `update` that changes the text. Redmine answers a stale one with an edit conflict, where the write would otherwise overwrite the other edit silently. Pass it whenever the new text was derived from a page read earlier. With `text_edits` a page that has moved on is refused before anything is sent. Ignored on an attachment-only `update` and by the other actions: Redmine checks the version only when the text changes, and an attachment-only `update` and a `rename` already send the version they read along with the text they echo back.
 - `text_edits` (list, optional): Change part of a long page in place, for `update`: `{"find": ..., "replace": ...}` pairs applied in order on the server. **Prefer this to `text` for a long page**, which would otherwise be written out in full into the tool argument. Each `find` must occur exactly once in the page as it stands after the preceding edits; zero matches or several refuse the whole call and change nothing. Line endings are normalized for matching and the page's own convention is restored on the way out. The write carries the version that was patched, so an edit landing in between is an edit conflict. Mutually exclusive with `text` and `text_upload_id`.
-- `text_upload_id` (string, optional): Take the whole page from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8, for `create` and `update`. For a long page that really is all new. Mutually exclusive with `text` and `text_edits`.
+- `text_upload_id` (string, optional): Take the whole page from a file staged with [`create_upload_ticket`](#create_upload_ticket), decoded as UTF-8, for `create` and `update`. For a long page that really is all new, when `create_upload_ticket` is listed. Mutually exclusive with `text` and `text_edits`.
 
 **Returns:**
 - `list`: array of page metadata dicts (`title`, `version`, `parent_title` if present, `created_on`, `updated_on`) — no body text
@@ -2496,9 +2600,9 @@ manage_redmine_wiki_page(
 ```
 
 **Notes:**
-- `list` and `get` are allowed in read-only mode; `create`, `update`, `delete`, and `rename` are blocked when `REDMINE_MCP_READ_ONLY=true`.
+- `list` and `get` are allowed in read-only mode; `create`, `update`, `delete`, and `rename` are blocked when `REDMINE_MCP_READ_ONLY=true`. `delete` alone is also blocked when `REDMINE_MCP_DISABLE_DELETE=true`.
 - Wiki page titles typically use underscores instead of spaces.
-- Content format (Textile/Markdown) depends on Redmine server configuration.
+- Content format depends on the Redmine server's Text formatting setting (Textile, Markdown, CommonMark or none). The tool's description states which syntax this server renders; `get_mcp_server_info` returns it as `text_formatting`. See `REDMINE_TEXT_FORMATTING`.
 - Use `get_redmine_attachment` to download wiki attachments.
 - `rename` requires the `rename_wiki_pages` permission. If the API user lacks it, Redmine **silently drops the title change** (the body still updates). The tool re-fetches the page at `new_title` after the update and returns an explicit error if the new title is unreachable.
 - The `rename` action implements `PUT /projects/{id}/wiki/{old_title}.json` and fetches the existing text automatically since Redmine requires `text` on every wiki update.
@@ -2670,7 +2774,9 @@ Reserve a slot for a file on the caller's own machine and return the URL to send
 - `filename` (string, optional): Name the attachment should get. Overridable later, but passing it now keeps the staged file recognisable.
 - `content_type` (string, optional): MIME type recorded with the staged file.
 
-**Returns:** `{upload_url, upload_id, ticket, filename, expires_at, max_bytes}`, or `{"error": ...}` when the server has no publicly reachable address (neither `PUBLIC_HOST` nor a routable `SERVER_HOST`) and therefore no URL to hand out.
+**Listed only when the server has an HTTP address** a caller can send the file to: a non-empty `PUBLIC_HOST`, or a routable `SERVER_HOST`. Over stdio (any stdio start, with or without `REDMINE_MCP_TRANSPORT=stdio`) or over HTTP without such an address, the tool is not in `tools/list`; a server on the caller's machine reads local files through `file_path` instead.
+
+**Returns:** `{upload_url, upload_id, ticket, filename, expires_at, max_bytes}`, or `{"error": ...}` for a direct caller when the server has no publicly reachable address (any stdio start, or neither a non-empty `PUBLIC_HOST` nor a routable `SERVER_HOST`) and therefore no URL to hand out, or when it cannot identify the caller to bind the slot to (see the notes below).
 
 **Flow:**
 1. Call `create_upload_ticket`.
@@ -2685,7 +2791,9 @@ curl -sS -H "X-Upload-Ticket: $TICKET" --data-binary @mockup.png "$UPLOAD_URL"
 - The ticket is good for **one** upload, for `REDMINE_MCP_UPLOAD_TICKET_MINUTES` (default 15), up to `max_bytes` (`REDMINE_MCP_UPLOAD_MAX_BYTES`, default 50 MiB). It authorises nothing else, which is why it can be handed to a model at all.
 - A reused or expired ticket is refused with 410; an unknown id or a wrong ticket with 404, deliberately indistinguishable so the endpoint cannot be used to probe which ids exist.
 - The staged file is swept on the same expiry as a downloaded attachment, so a failed attach can be retried without sending the file again.
-- `POST /uploads/{upload_id}` is guarded by the ticket, not by the MCP session's auth — the same capability model `/files/{file_id}` uses for downloads.
+- The slot is bound to the caller who created the ticket, and only that caller can name its `upload_id` in a tool afterwards. Anyone else is answered exactly as for an id that was never issued ("No staged upload ..."), before any check that would say whether the slot was filled or has expired, so the binding cannot be used to probe ids either. This matters because the `upload_id` is the path of the `upload_url` and so ends up in proxy access logs. The caller is identified by the Redmine user bound to the session in `api-key-login`, by the token's `sub` in `oauth` and `oauth-proxy` (or, when the introspection response carries none, by one `GET /users/current.json` per ticket and per staged read; see [OAuth setup](oauth-setup.md#2c-optional-name-the-user-in-the-introspection-response)), and by a SHA-256 digest of the `X-Redmine-API-Key` in `legacy-per-user`. In `legacy` mode every caller is the one configured account, so slots are not bound. In every other mode a ticket whose caller cannot be identified — say the `/users/current.json` lookup fails — is refused with an error rather than created unbound, since an unbound slot is one anyone could read. The error says what to do for the mode: in `oauth` and `oauth-proxy` try again, and if it persists check that the token can read `GET /users/current.json`; in `api-key-login` reconnect to sign in again; in `legacy-per-user` send a valid key in the `X-Redmine-API-Key` header over TLS.
+- A staged file is reachable only through its `upload_id`. `ATTACHMENTS_DIR` is a `file_path` root because downloaded attachments land there, but a staged upload's own files in it (its bytes, its `metadata.json` record, and any `.tmp` file) and the per-id directories answer `file_path` exactly as a missing file does, so a path is neither a way around the binding nor a way to tell which ids exist.
+- `POST /uploads/{upload_id}` is guarded by the ticket alone, not by the MCP session's auth — the same capability model `/files/{file_id}` uses for downloads. That is deliberate: the bytes are often sent by a different process than the one that asked for the ticket, such as a shell command, and the ticket already limits that request to one upload of a bounded size. Reading the file back is what is bound to the caller.
 
 ---
 
@@ -2696,8 +2804,8 @@ Upload a file to a Redmine project's Files section. Uses Redmine's standard two-
 This is the project's document store, not an attachment on something. To attach a file to an issue, pass `uploads` to `create_redmine_issue` or `update_redmine_issue`; to a wiki page, pass `uploads` to `manage_redmine_wiki_page`. All three take the same content sources as this tool.
 
 **Provide exactly ONE of `upload_id`, `source_url`, `content_base64`, or `file_path`:**
-- `upload_id` (string) — a file staged with `create_upload_ticket`. **The way to send a file that lives on the caller's own machine**; the bytes never enter a tool argument.
-- `source_url` (string) — the server downloads from an HTTP(S) URL. Preferred whenever the file is already reachable at one, including chaining from another MCP tool that returns a download URL, since it spares the caller the bytes entirely.
+- `upload_id` (string): a file staged with `create_upload_ticket`, when it is listed: then the way to send a file that lives on the caller's own machine; the bytes never enter a tool argument. Only the caller who created the ticket can name it.
+- `source_url` (string): the server downloads from an HTTP(S) URL. Preferred whenever the file is already reachable at one, including chaining from another MCP tool that returns a download URL, since it spares the caller the bytes entirely. An operator can limit the hosts it reaches with `REDMINE_MCP_FETCH_ALLOWED_HOSTS` (exact hostnames, checked on every redirect hop) or turn it off with `none`; a refused host returns an error naming the setting.
 - `content_base64` (string) — raw file bytes encoded as base64. For content the caller **generated** and that is small: a short CSV, an SVG, a note. Not for a file on disk — the payload is written out by the model itself. Pass `sha256` with it.
 - `file_path` (string): a path read on **this server's own** filesystem, inside `ATTACHMENTS_DIR` or a directory listed in `REDMINE_MCP_UPLOAD_FILE_ROOTS`. Filename is derived from the path if `filename` is omitted. It reaches the caller's own files only where the server runs on the caller's machine; against a server on a different host a caller-side path cannot be read, whatever the roots are set to.
 
@@ -2754,7 +2862,7 @@ upload_file(
 **Notes:**
 - Respects `REDMINE_MCP_READ_ONLY`.
 - After successful upload, the tool re-fetches full metadata (filename, size, author, etc.) via `GET /attachments/{id}.json`, since Redmine returns HTTP 204 on create with no body.
-- `file_path` access is restricted by the server to prevent path traversal. Only paths inside `ATTACHMENTS_DIR` or explicitly allowed directories (`REDMINE_MCP_UPLOAD_FILE_ROOTS`) are permitted.
+- `file_path` access is restricted by the server to prevent path traversal. Only paths inside `ATTACHMENTS_DIR` or explicitly allowed directories (`REDMINE_MCP_UPLOAD_FILE_ROOTS`) are permitted. Inside `ATTACHMENTS_DIR`, only downloaded attachments are; a file staged with `create_upload_ticket` and the server's records read as missing, and a staged file is attached through its `upload_id`.
 
 ---
 
@@ -2771,7 +2879,7 @@ Delete a file from a Redmine project. Uses `DELETE /attachments/{id}.json` since
 **Notes:**
 - Redmine's `DELETE /attachments/{id}.json` removes ANY attachment, not just project files. To prevent accidental deletion of issue attachments, `delete_file` first fetches the target and checks its `container_type`. If it's not `Project` (e.g., it's an `Issue` or `WikiPage` attachment), the tool refuses and tells the caller how to bypass.
 - To intentionally delete an issue/wiki/news attachment via this tool, pass `confirm_delete_any_attachment=True`.
-- Respects `REDMINE_MCP_READ_ONLY`.
+- Respects `REDMINE_MCP_READ_ONLY` and `REDMINE_MCP_DISABLE_DELETE`.
 
 ---
 
@@ -2795,7 +2903,7 @@ Download a Redmine attachment and return a usable reference to it. Works in both
 }
 ```
 
-**Returns (stdio mode** — neither `PUBLIC_HOST` nor a non-loopback `SERVER_HOST` set):
+**Returns (stdio mode:** any stdio start, or neither a non-empty `PUBLIC_HOST` nor a non-loopback `SERVER_HOST` set):
 ```json
 {
     "file_path": "/absolute/local/path/uuid/document.pdf",
@@ -2811,7 +2919,8 @@ Download a Redmine attachment and return a usable reference to it. Works in both
 Callers distinguish the two shapes via `uri_type`: `"http"` or `"file"`. Per the #109 wrap policy, `filename` is structured metadata and is returned verbatim (not wrapped in `<insecure-content>` tags).
 
 **Mode detection (post-#105):**
-- An **explicit `PUBLIC_HOST`** (any value, including `localhost` / `127.0.0.1`) selects HTTP mode. This is the correct behavior for Docker port-forwarded deployments where `localhost` on the host actually does reach the container's HTTP server.
+- **Any stdio start** (`REDMINE_MCP_TRANSPORT=stdio`, or a run that chose stdio itself, such as a bare `mcp.run()`) always selects stdio mode, even with `PUBLIC_HOST` set: no HTTP server is running to serve the URL.
+- A **non-empty `PUBLIC_HOST`** (any value, including `localhost` / `127.0.0.1`; surrounding spaces are stripped, and an empty value counts as unset) selects HTTP mode. This is the correct behavior for Docker port-forwarded deployments where `localhost` on the host actually does reach the container's HTTP server.
 - Otherwise, `SERVER_HOST` is consulted; non-loopback values promote to HTTP mode. Loopback values (`localhost`, `127.0.0.1`, `0.0.0.0`) keep stdio mode because `SERVER_HOST` is the bind address and `0.0.0.0` is not a reachable URL host.
 - Otherwise stdio mode is used and `file_path` is returned.
 - Port is resolved via `PUBLIC_PORT` → `SERVER_PORT` → `8000`.
@@ -3022,7 +3131,7 @@ Use cases: "What's the current timeline for project X?", "Which issues are overd
 
 ## Products (RedmineUP Products plugin)
 
-These tools require the **RedmineUP Products** plugin and `REDMINE_PRODUCTS_ENABLED=true`.
+These tools require the **RedmineUP Products** plugin. `manage_product` needs `REDMINE_PRODUCTS_ENABLED=true`; `manage_order` needs `REDMINE_ORDERS_ENABLED=true`.
 
 ### `manage_product`
 
@@ -3078,6 +3187,55 @@ manage_product(action="update", product_id=42, fields={"price": 39.99})
 **Notes:**
 - `list` and `get` are allowed in read-only mode; `create` and `update` are blocked when `REDMINE_MCP_READ_ONLY=true`.
 - The plugin does not expose a delete endpoint, so `manage_product` has no `delete` action.
+
+---
+
+### `manage_order`
+
+List or read the orders of the RedmineUP Products plugin. Read-only: there is no write action.
+
+Requires the **RedmineUP Products** plugin, `REDMINE_ORDERS_ENABLED=true`, and the `orders` project module enabled on the project. Orders have their own flag rather than riding `REDMINE_PRODUCTS_ENABLED` because the plugin declares them as a separate project module (`project_module :orders`, next to `:products`) with its own permissions, so a deployment may enable one without the other. In OAuth mode the token must carry `view_orders_list` for `list` and `view_orders` for `get`; enabling the flag advertises both as scopes, and the OAuth application has to grant them.
+
+**Parameters:**
+- `action` (string, required): Allowed: `list`, `get`
+- `project_id` (integer or string, optional): For `list`, restrict to orders in this project and, under Redmine's default "Display subprojects issues on main projects by default" setting, its subprojects (omitted = every order the caller can see)
+- `contact_id` (integer, optional): For `list`, only orders placed by this contact. Sent to Redmine as the `contact` filter, which is what `OrderQuery` calls it
+- `status_id` (integer or string, optional): For `list`, filter by order status. A numeric order status id, or one of `"o"` (open: processing and draft, the default Redmine applies anyway), `"c"` (completed and canceled), `"*"` (any status)
+- `search` (string, optional): For `list`, free-text search over the order number, subject and description and the contact's first name, last name, company and email. Each space-separated word matches on its own (OR), so more words return more orders, not fewer
+- `limit` (integer, optional): For `list`, max results per call (default `100`, capped at 100 by Redmine)
+- `offset` (integer, optional): For `list`, orders to skip, for paging past the first 100 (default `0`)
+- `include` (string, optional): For `list`, `lines` (each order's product lines). For `get`, comma-separated, any of `lines`, `comments`, `attachments`. Any other name is refused rather than silently ignored
+- `include_custom_fields` (boolean, optional): For `list`, return each order's `custom_fields` values (default `false`)
+- `custom_field_ids` (list of integers, optional): For `list`, return only these custom fields in each order's `custom_fields`; implies `include_custom_fields`
+- `order_id` (integer): Required for `get`
+
+**Returns:**
+- `list`: `{"orders": [...], "pagination": {...}}`, always. `pagination` has the keys `list_redmine_issues` returns with `include_pagination_info`: `total`, `limit`, `offset`, `count`, `has_next`, `has_previous`, `next_offset`, `previous_offset`. `total` is Redmine's own `total_count`, which counts the search too, so it stays accurate under `search`. Each order carries `custom_fields: null` plus `custom_fields_count` unless `include_custom_fields` or `custom_field_ids` was given; `null` means "not requested" and `[]` means "this order has none". The Light edition of the Products plugin has no order custom fields and its order API renders none, so there `custom_fields` is always `[]` on `get` and `custom_fields_count` is always `0` on `list`
+- `get`: order dict with `id`, `number`, `subject`, `order_date`, `completed_date`, `amount`, `currency`, `description`, `contact`, `project`, `status` (`{id, name, is_closed}`), `author`, `assigned_to`, `custom_fields` (always), `created_at`, `updated_at`, plus `lines`, `comments` (`{id, text, author, created_on, updated_on}`) and `attachments` when requested. Keys follow the plugin's JSON, so the timestamps are `created_at` / `updated_at`
+- `lines` entries: `{id, position, product, description, quantity, tax, discount, price, total}`; `product` is `{id, name}`, or `null` for a free-form line
+- Error: `{"error": "..."}`
+
+**Examples:**
+
+```python
+# Open orders in a project (open is Redmine's default)
+manage_order(action="list", project_id="sales")
+
+# Every order a contact has placed, whatever its status, with product lines
+manage_order(action="list", contact_id=42, status_id="*", include="lines")
+
+# The next page
+manage_order(action="list", status_id="*", limit=50, offset=50)
+
+# One order with its lines, comments and attachments
+manage_order(action="get", order_id=17, include="lines,comments,attachments")
+```
+
+**Notes:**
+- **`list` returns only OPEN orders unless you ask for more.** `OrderQuery` seeds itself with a `status_id` filter on operator `o` (statuses of type processing or draft), so completed and canceled orders are absent from an unfiltered call. Pass `status_id="*"` for all statuses, `"c"` for completed and canceled, or a numeric id for one status.
+- **`list` needs both permissions on the user's role.** `orders#index` requires `view_orders_list`, checked through `find_optional_project`, and its rows come from `Order.visible`, which filters on the role's `view_orders`. A user whose role holds only `view_orders_list` gets an empty list, not an error. `Order.visible` does not consult the OAuth token, so the token itself needs only `view_orders_list` for `list`. `get` needs `view_orders`.
+- **`lines` is absent when an order has none, even when requested.** The plugin renders the array only for an order that has lines, so on a `list` with `include="lines"` a missing `lines` key means "no lines", not "not requested". `comments` and `attachments` are present (possibly empty) whenever `get` asked for them.
+- `description`, a line's `description` and a comment's `text` are wrapped in `<insecure-content>` boundary tags so downstream LLMs treat them as untrusted data. `number`, `subject` and the `id`/`name` refs are short label-shaped fields and are returned verbatim, matching `subject` on issues.
 
 ---
 
@@ -3196,7 +3354,7 @@ manage_contact(action="remove_from_project", contact_id=42, project_id="support"
 ```
 
 **Notes:**
-- `list` and `get` are allowed in read-only mode; `create`, `update`, `delete`, `assign_to_project`, and `remove_from_project` are blocked when `REDMINE_MCP_READ_ONLY=true`.
+- `list` and `get` are allowed in read-only mode; `create`, `update`, `delete`, `assign_to_project`, and `remove_from_project` are blocked when `REDMINE_MCP_READ_ONLY=true`. `delete` alone is also blocked when `REDMINE_MCP_DISABLE_DELETE=true`.
 - **Pagination metadata.** `total` is the `total_count` the contacts response carries alongside the collection itself, so it costs no extra request and a truncated read is visible without paging until an empty page comes back. The CRM plugin renders it: `app/views/contacts/index.api.rsb` wraps the array in `api_meta(:total_count => @contacts_count, :offset => @offset, :limit => @limit)` (confirmed on 4.4.5 Pro).
 - **`has_next` is measured, not guessed.** A further page exists when `offset + limit` is below the total, rather than when "the page came back full", so a collection whose size is an exact multiple of the page size is not reported as having one more page than it has. `list_redmine_issues` still infers `has_next` from a full page and can be wrong on that boundary.
 - **`total` is `null` when no reported total measures the collection being paged.** Read it as "not reported", never as a number. Two cases produce it. A build that renders no `total_count` at all is one. The other is `search`: `ContactsController#index` counts with `@query.object_count`, which applies the query filters but *not* `params[:search]` -- `ContactQuery` registers no `search` filter -- while the rows come from `results_scope(:search => ...)`. The reported total therefore describes the collection before the search, so it is not offered as this page's total. Every other narrowing parameter this tool sends (`project_id`, `tags`, `assigned_to_id`, `author_id` and the Pro attribute filters) *is* a registered filter, so those narrow the count too and `total` stays exact. Whenever `total` is `null`, `has_next` falls back to the full-page inference rather than going `null` too, because a `null` is falsy and a caller testing it would stop mid-collection.
@@ -3217,17 +3375,20 @@ Requires the **RedmineUP CRM** plugin in its **Pro** edition, `REDMINE_DEALS_ENA
 - `status_id` (integer or string, optional): For `list`, filter by deal status. A numeric id, or one of `"o"` (open, the default Redmine applies anyway), `"c"` (won/lost), `"*"` (any status). For `create`, the status to open the deal in (numeric id only)
 - `assigned_to_id` (integer, optional): For `list`, filter by assignee user ID
 - `limit` (integer, optional): For `list`, max results per call (default `100`, capped at 100 by Redmine)
+- `offset` (integer, optional): For `list`, deals to skip — needed to page past the first 100. `list` still returns a bare array, so page by calling again at `offset + limit` until a call returns fewer than `limit` deals; that short page is the last
+- `include_custom_fields` (boolean, optional): For `list`, return each deal's `custom_fields` values. Default: `false`. Costs no extra request -- the plugin's `deals/index.api.rsb` renders every deal custom field on every deal whether or not it carries a value, so the data is already in the payload -- but returning it on every row is the payload cost. Without it a listed deal still carries `custom_fields`, holding `null`, beside `custom_fields_count` saying how many were withheld: `null` means "not requested" and `[]` means "this deal has none". `get` returns the values always
+- `custom_field_ids` (array of integers, optional): For `list`, return only these custom fields in each deal's `custom_fields`, e.g. `[42, 43]`, in the order the payload carries them. Implies `include_custom_fields`. The IDs are each entry's `id`. As with `include_custom_fields`, no `custom_fields_count` comes back, and `[]` means the deal carries none of them; an ID no deal carries is not an error. An empty list is refused
 - `deal_id` (integer): Required for `get`, `update`, and `delete`
 - `include` (string, optional): For `get`, comma-separated includes: `notes`, and `lines` (product lines, when the Products plugin is installed)
 - `name` (string): Required for `create`
-- `contact_id` (integer, optional): For `create`, the contact the deal belongs to
+- `contact_id` (integer, optional): For `list`, return only deals whose contact is this contact ID — `DealQuery`'s `contact_id` filter, which matches the deal's `contact`, not its `related_contacts`. Open deals only unless `status_id` says otherwise. For `create`, the contact the deal belongs to
 - `assigned_to_id` (integer, optional): For `list`, filter by assignee. For `create`, the user to assign the new deal to
 - `price` (number or string, optional), `currency` (string, optional), `due_date` (string, optional): For `create`
 - `fields` (dict): For `update`, fields to update. Allowed keys: `name`, `background`, `currency`, `price`, `price_type`, `duration`, `project_id`, `author_id`, `assigned_to_id`, `status_id`, `contact_id`, `category_id`, `probability`, `due_date`, `custom_field_values`, `custom_fields`, `watcher_user_ids`. For `create`, additional fields beyond the named parameters
 
 **Returns:**
-- `list`: array of deal dicts
-- `get`/`create`: deal dict with `id`, `name`, `price`, `currency`, `price_type`, `duration`, `probability`, `due_date`, `background`, `project`, `status`, `category`, `author`, `contact`, `assigned_to`, `related_contacts`, `created_on`, `updated_on`. A `notes` key is added only when `include="notes"` was requested and the plugin returned notes, so its absence means "not requested" rather than "none". `custom_fields` is accepted on writes but not returned. `manage_product` differs, returning `custom_fields` on `list`, `get` and `create`, as does `manage_document` on `get`; `manage_contact` returns contact `custom_fields` on `get` and `create`, and on `list` under `include_custom_fields` or `custom_field_ids`
+- `list`: array of deal dicts. A listed deal carries `custom_fields` values only under `include_custom_fields=true`, or just the fields named under `custom_field_ids`; otherwise that key is `null` and `custom_fields_count` carries the number withheld
+- `get`/`create`: deal dict with `id`, `name`, `price`, `currency`, `price_type`, `duration`, `probability`, `due_date`, `background`, `project`, `status`, `category`, `author`, `contact`, `assigned_to`, `related_contacts`, `created_on`, `updated_on`, and `custom_fields` (values included, each `{id, name, value}`, with `value` a list for a multi-value field). A `notes` key is added only when `include="notes"` was requested and the plugin returned notes, so its absence means "not requested" rather than "none"
 - `update`: `{"success": true, "deal_id": N, "updated_fields": [...]}`
 - `delete`: `{"success": true, "deal_id": N, "message": ...}`
 - Error: `{"error": "..."}`
@@ -3240,6 +3401,9 @@ manage_deal(action="list", project_id="sales", assigned_to_id=5, limit=50)
 
 # Every deal regardless of status, including won and lost
 manage_deal(action="list", project_id="sales", status_id="*")
+
+# Every deal for one contact, any status, second page of 100
+manage_deal(action="list", contact_id=42, status_id="*", offset=100)
 
 # Fetch a single deal with its notes
 manage_deal(action="get", deal_id=9, include="notes")
@@ -3263,7 +3427,7 @@ manage_deal(action="delete", deal_id=9)
 ```
 
 **Notes:**
-- `list` and `get` are allowed in read-only mode; `create`, `update`, and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`.
+- `list` and `get` are allowed in read-only mode; `create`, `update`, and `delete` are blocked when `REDMINE_MCP_READ_ONLY=true`. `delete` alone is also blocked when `REDMINE_MCP_DISABLE_DELETE=true`.
 - **`list` returns only OPEN deals unless you ask for more.** `DealQuery` seeds itself with a `status_id` filter on operator `o`, the same default `/issues.json` applies, so won and lost deals are absent from an unfiltered call. Pass `status_id="*"` for all statuses, `"c"` for won and lost, or a numeric id for one status — `status_id` is a `:list_status` filter, so Redmine accepts those operators alongside a plain id.
 - **All five actions require `view_deals`.** `deals#index` is excluded from `before_action :authorize` but then runs `find_optional_project`, whose Redmine implementation calls `authorize_global`, so it is authorized too — a caller without the permission gets a permission error, not an empty list. `Deal.visible` narrows what a permitted caller sees; it does not substitute for the check.
 - **`price` is sent as a string.** The plugin parses it with `String#gsub!` against the instance's configured thousands and decimal separators, so a JSON number raises `NoMethodError` server-side. Pass an unformatted value such as `"1500.5"`; pre-formatted input is reinterpreted per those settings.
@@ -3313,7 +3477,7 @@ Available when `REDMINE_CRM_ENABLED=true` or `REDMINE_DEALS_ENABLED=true`. A not
 
 **Returns:** `get`/`create` a note dict `{id, source {id, name, type}, subject, content, type_id, note_type, author, created_on, updated_on}` (`content` is wrapped in `<insecure-content>` boundary tags, timestamps are ISO-8601); `update` `{success, note_id, updated_fields}`; `delete` `{success, note_id, message}`.
 
-**Permissions:** the plugin checks `delete_notes` (or `delete_own_notes` for the author) for both editing and deleting. In OAuth mode enabling either CRM flag advertises `add_notes`, `delete_notes` and `delete_own_notes` as scopes.
+**Permissions:** deleting needs `delete_notes` (or `delete_own_notes` for the author). Editing needs `edit_notes` (or `edit_own_notes`) on CRM 4.5.1 and later; earlier versions check the delete permissions for editing too. In OAuth mode enabling either CRM flag advertises `add_notes`, `delete_notes` and `delete_own_notes` as scopes. `edit_notes` and `edit_own_notes` are advertised only when `REDMINE_CRM_NOTE_EDIT_SCOPES=true` is also set, because CRM versions before 4.5.1 do not define them and Redmine fails OAuth consent with `invalid_scope` for the whole list if one requested scope is unknown. Without the flag, `update` is denied for OAuth tokens on CRM 4.5.1 and later; API-key and legacy auth are unaffected.
 
 **Example:**
 ```json
@@ -3327,6 +3491,8 @@ List the tags in use on RedmineUP CRM contacts, with their colors. Use it to dis
 Requires `REDMINE_CRM_ENABLED=true`. Read-only. No parameters.
 
 **Returns:** a list of `{id, name, color}` ordered by name.
+
+CRM 4.5.1 removed the plugin's tags endpoint. On those versions the tool collects the names from the `tag_list` of every contact the user can see, paging through the contacts list, and returns `id` and `color` as `null`. On a large CRM that is one request per 100 contacts.
 
 ### `manage_deal_category`
 
@@ -3503,41 +3669,129 @@ send_helpdesk_email_reply(
 **Notes:**
 - Calls `POST /helpdesk/email_note.json`. The plugin documents only the `.xml` form, but the JSON form accepts and returns the same fields.
 - Works only on a Helpdesk ticket, meaning an issue with a customer attached.
-- `customer` comes from the response's `contact` key (Helpdesk 4.3) or `customer` key (Helpdesk 4.2).
-- Under OAuth, the tool requires the `add_issue_notes` scope. The plugin's endpoint itself checks no project role or permission (per a reading of the Helpdesk 4.2.9 controller in [#301](https://github.com/jztan/redmine-mcp-server/issues/301)), so with an API key any authenticated Redmine user can send through it. `REDMINE_HELPDESK_ENABLED` and read-only mode are the server-side gates.
+- `customer` comes from the response's `contact` key (Helpdesk 4.3) or `customer` key (Helpdesk 4.2). On Helpdesk 4.5 its `id` is null when the caller cannot see the contact.
+- Under OAuth, the tool requires the `add_issue_notes` scope, and `REDMINE_HELPDESK_ENABLED` also advertises `send_response`. Helpdesk 4.5 requires `send_response` on the project, in both the caller's role and the token, and an issue the caller can see. Older versions check no project role or permission (per a reading of the Helpdesk 4.2.9 controller in [#301](https://github.com/jztan/redmine-mcp-server/issues/301)), so with an API key any authenticated Redmine user can send through them. `REDMINE_HELPDESK_ENABLED` and read-only mode are the server-side gates.
 
 ### `manage_helpdesk_ticket`
 
-Read a Helpdesk ticket's own data, or move the ticket to another existing contact. `get_redmine_issue` does not return the Helpdesk fields, and `update_redmine_issue` cannot change the ticket's customer (a `customer_id` key is reported in `unverified_fields` and changes nothing).
+Read a Helpdesk ticket's own data, open a new ticket for an existing contact, or move a ticket to another existing contact. `get_redmine_issue` does not return the Helpdesk fields, and `update_redmine_issue` cannot change the ticket's customer (a `customer_id` key is reported in `unverified_fields` and changes nothing).
 
-Requires `REDMINE_HELPDESK_TICKETS_ENABLED=true` and the Helpdesk and CRM plugins. `set_contact` is a **write operation** and is blocked in read-only mode; `get` is not.
+Requires `REDMINE_HELPDESK_TICKETS_ENABLED=true` and the Helpdesk and CRM plugins. `set_contact` and `create` are **write operations** and are blocked in read-only mode; `get` is not.
 
 **Parameters:**
-- `action` (string, required): `get` or `set_contact`
-- `issue_id` (integer, required): the ticket's issue id
-- `contact_id` (integer): `set_contact` only; the contact to assign
-- `email` (string): `set_contact` only; an email address of the contact to assign, matched exactly and case-insensitively among the issue's project's contacts. Give exactly one of `contact_id` and `email`.
+- `action` (string, required): `get`, `set_contact` or `create`
+- `issue_id` (integer): `get` and `set_contact`, required; the ticket's issue id. `create` refuses it.
+- `contact_id` (integer): `set_contact` and `create`; the contact to assign
+- `email` (string): `set_contact` and `create`; an email address of the contact to assign, matched exactly and case-insensitively among the project's contacts. Give exactly one of `contact_id` and `email`.
+- `project_id` (integer): `create`, required; the numeric id of the project to open the ticket in
+- `subject` (string): `create`, required
+- `description` (string): `create`
+- `tracker_id`, `priority_id`, `assigned_to_id` (integer): `create`. Helpdesk may replace `assigned_to_id` with the contact's own assignee when its "assign contact user" setting is on.
+- `custom_fields` (list): `create`; values as `[{"id": 2, "value": "QA"}]`. A project's required custom fields must be set, or Helpdesk refuses the ticket.
+- `source` (string): `create`; one of `email`, `web`, `phone`, `twitter`, `conversation`. Helpdesk uses `web` when omitted.
+- `cc_address` (string): `create`; addresses to copy on later replies
+- `ticket_date` (string): `create`; the request date as `YYYY-MM-DD`, today when omitted
 
-**Returns:** `{issue_id, contact, from_address, to_address, cc_address, message_id, source, is_incoming, ticket_date, reaction_time, first_response_time, resolve_time, last_agent_response_at, last_customer_response_at, vote, vote_comment, content}`, where `contact` is `{id, name}`. `set_contact` adds `previous_contact` (`{id, name}`). If the change went through but the updated ticket cannot be read back, the result carries a `warning`, `contact` holds only the new id, and `previous_contact` is still reported. `contact.name`, `previous_contact.name`, `content`, `vote_comment` and the address and `message_id` fields are wrapped in `<insecure-content>` tags: the plugin copies the addresses and message id from inbound email headers. On failure, `{"error": ...}` naming the step that failed and what to do about it.
+**Returns:** `{issue_id, contact, from_address, to_address, cc_address, message_id, source, is_incoming, ticket_date, reaction_time, first_response_time, resolve_time, last_agent_response_at, last_customer_response_at, vote, vote_comment, content}`, where `contact` is `{id, name}`, with `id` null on Helpdesk 4.5 when the caller cannot see the contact. `set_contact` adds `previous_contact` (`{id, name}`); `create` adds `project_id`, and `issue_id` is the new ticket's issue id. If the change went through but the updated ticket cannot be read back, the result carries a `warning`, `contact` holds only the new id, and `previous_contact` is still reported. `contact.name`, `previous_contact.name`, `content`, `vote_comment` and the address and `message_id` fields are wrapped in `<insecure-content>` tags: the plugin copies the addresses and message id from inbound email headers. On failure, `{"error": ...}` naming the step that failed and what to do about it.
 
 **Example:**
 ```python
 manage_helpdesk_ticket(action="get", issue_id=804)
 manage_helpdesk_ticket(action="set_contact", issue_id=804, email="bob@example.com")
+manage_helpdesk_ticket(
+    action="create",
+    project_id=1,
+    subject="Printer on fire",
+    description="The office printer is smoking.",
+    email="bob@example.com",
+    source="phone",
+)
 ```
 
 **Notes:**
-- Both actions read `GET /issues/<id>.json` first. The plugin's own ticket lookup does not check issue visibility, so this keeps a caller from reading a private issue's description through the ticket.
+- `get` and `set_contact` read `GET /issues/<id>.json` first. The plugin's own ticket lookup does not check issue visibility, so this keeps a caller from reading a private issue's description through the ticket.
 - `set_contact` never creates a contact and never converts a plain issue into a ticket, both of which the plugin's `PUT /helpdesk_tickets/<id>.json` does on its own. It refuses an issue that is not a ticket, and a contact that is unknown, not visible, not linked to the issue's project, or without an email address. The project rule matches the web UI's default; a deployment with the CRM setting `cross_project_contacts` on can link the contact with `manage_contact(action="assign_to_project")` first.
-- An `email` lookup searches the issue's project's contacts, up to 500 of them; a broader match is refused with a request for `contact_id`.
+- `create` calls `POST /helpdesk_tickets.json` for a contact that is already linked to the project and has an email address, the same rule as `set_contact`. It never creates a contact and never emails the customer: the plugin's `send_as` option is not offered. Create a missing contact first with `manage_contact(action="create")`.
+- `create` is not idempotent: calling it again opens a second ticket. If Helpdesk fails with an internal error, the error says the ticket may have been created anyway; check with `list_redmine_issues` before retrying. If the new ticket comes back attached to a different contact, the tool moves it to the checked one and adds a `warning`.
+- An `email` lookup searches the project's contacts, up to 500 of them; a broader match is refused with a request for `contact_id`.
 - After the change, replies go to the contact's **primary** email, even when it was found by a secondary one.
 - Redmine keeps no journal entry for a contact change, so `previous_contact` is the only record of the old value.
 - If someone removes the ticket's Helpdesk record in the moment between the tool's check and its write, the write recreates the record. With the Helpdesk settings "assign contact user" and "create private tickets" both on, that also makes the issue private.
-- OAuth scopes: `get` needs `view_issues` and `view_helpdesk_tickets`; `set_contact` also needs `edit_helpdesk_tickets` and `view_contacts`. The flag advertises `view_helpdesk_tickets`, `view_contacts`, `view_private_contacts` and `edit_helpdesk_tickets` (the last unless read-only).
+- OAuth scopes: `get` needs `view_issues` and `view_helpdesk_tickets`; `set_contact` also needs `edit_helpdesk_tickets` and `view_contacts`; `create` needs `add_issues`, `view_contacts` and `edit_helpdesk_tickets`. The flag advertises `view_helpdesk_tickets`, `view_contacts`, `view_private_contacts` and `edit_helpdesk_tickets` (the last unless read-only).
 
 **Acknowledgement:** RedmineUP provided evaluation copies of the Helpdesk PRO (4.3.1) and CRM PRO (4.5.0) plugins for verifying `send_helpdesk_email_reply` and `manage_helpdesk_ticket` against a real Pro instance on Redmine 6.1.1.
 
 ---
+
+## Invoices and Finance (RedmineUP Invoices and Finance plugins)
+
+Two plugin families, each behind its own flag. `manage_invoice` and `manage_invoice_payment` need the **RedmineUP Invoices** plugin (4.4.2 or later, which needs CRM 4.5.0 or later), `REDMINE_INVOICES_ENABLED=true` and the `contacts_invoices` project module. `manage_finance_account` and `manage_finance_operation` need the **RedmineUP Finance** plugin (2.2.0 or later, which needs CRM 4.4.8 or later), `REDMINE_FINANCE_ENABLED=true` and the `finance` project module. Neither plugin can share a Redmine with `additionals` or `additional_tags`.
+
+The plugins answer an update or delete with an empty `200` even when they did nothing, so every write re-reads the record and reports what it found. Free-text fields (descriptions, line descriptions, payment descriptions) are wrapped in boundary tags. In OAuth mode the scopes are listed in [oauth-setup.md](oauth-setup.md); a write action needs its own permission plus the view permission, and creating an invoice, account or operation also needs `view_project`.
+
+### `manage_invoice`
+
+List, get, create, update, or delete invoices and their lines.
+
+**Parameters:**
+- `action` (string, required): `list`, `get`, `create`, `update`, `delete`
+- `invoice_id` (integer): Required for `get`, `update`, `delete`
+- `project_id` (integer or string): `list`: restrict to a project. `create`: required; the project must be active and have the invoices module. Redmine's own fallback files an invoice with an unknown or missing project in the first invoice project, so the tool checks the project itself and refuses instead
+- `contact_id` (integer): `list`: only this contact's invoices. `create`: the invoice's contact
+- `status_id` (integer or string): `list`: `0` Estimate, `1` Draft, `2` Sent, `3` Paid, `4` Canceled, or `"o"` (open), `"c"` (closed), `"*"` (any). The plugin hides Paid and Canceled invoices unless you pass `"c"` or `"*"`
+- `search` (string): `list`: free-text search
+- `limit` (integer, 1 to 100, default 100), `offset` (integer, default 0): `list` paging
+- `number`, `invoice_date` (`YYYY-MM-DD`), `due_date` (`YYYY-MM-DD`), `currency`, `description`: `create` fields
+- `lines` (list of objects): invoice lines. Allowed keys: `id`, `description`, `quantity`, `price`, `units`, `tax`, `position`, `_destroy`. On `update`, give a line's `id` to change it and `"_destroy": true` to remove it
+- `fields` (object): `update`: the keys to change. Allowed: `number`, `subject`, `invoice_date`, `due_date`, `currency`, `description`, `discount`, `status_id`, `contact_id`, `order_number`; `project_id` is refused because an invoice does not move
+
+**Returns:**
+- `list`: `{"invoices": [...], "pagination": {...}}`. List items carry no `lines`, `payments`, `discount` or `description`, because the plugin's list view omits them; use `get` for those
+- `get` and `create`: the invoice with `number`, `invoice_date`, `due_date`, `currency`, `amount`, `balance_paid` (the amount **paid**, not the amount owed), `status`, `contact`, `project`, `lines` and `payments`
+- `update`: `{"updated_fields": [...], "invoice": {...}}` from a re-read
+- `delete`: `{"deleted": true, "invoice_id": N}` only after a re-read shows 404
+- Error: `{"error": "..."}`
+
+**Notes:**
+- **Update keeps the discount.** The plugin resets `discount` to 0 when an update leaves it out, which changes the amount. The tool reads the invoice first and resends the current value.
+- **Deleting an invoice removes its payments without callbacks**, which can leave a linked Finance operation behind.
+
+### `manage_invoice_payment`
+
+List, get, add, or delete an invoice's payments. The plugin has no payment update, so there is no `update` action.
+
+**Parameters:** `action` (`list`, `get`, `create`, `delete`); `invoice_id` (`list` filter; required for `create` and `delete`); `payment_id` (`get`, `delete`); `amount` (number above 0, `create`); `payment_date` (`YYYY-MM-DD`, required for `create`); `description` (`create`); `limit` and `offset` (`list`).
+
+**Returns:** `list` `{"payments": [...], "pagination": {...}}`; `get` one payment; `create` the payment plus `invoice` (`id`, `status`, `balance_paid`); `delete` `{"deleted": true, "payment_id": N, "invoice": {...}}`.
+
+**Notes:**
+- A payment changes the invoice's status by itself: one that covers the amount sets it to Paid, and deleting it leaves the invoice Sent, not Draft. Both calls return the new state.
+- The plugin deletes by payment id and ignores the invoice id in the URL, so the tool confirms the payment belongs to `invoice_id` first and refuses otherwise.
+- Deleting needs `edit_invoice_payments`, and also `delete_operations` when the payment is linked to a Finance operation. When the plugin refuses silently the tool reports that the payment still exists.
+
+### `manage_finance_account`
+
+List, get, create, update, or delete finance accounts.
+
+**Parameters:** `action`; `account_id` (`get`, `update`, `delete`); `project_id` (`list` filter; required for `create`, the project must be active with the finance module); `name`, `currency`, `description` (`create`); `fields` (`update`, allowed keys `name`, `description`, `currency`).
+
+**Returns:** `list` `{"accounts": [...], "total_count": N}` (the plugin does not page accounts); `get` and `create` one account with `amount`, `currency` and `project`; `update` `{"updated_fields": [...], "account": {...}}`; `delete` `{"deleted": true, "account_id": N}`.
+
+**Notes:** An account's `amount` follows its operations and cannot be set. The plugin does not delete an account that still has operations and still answers success; the tool reports that the account still exists, so delete its operations first.
+
+### `manage_finance_operation`
+
+List, get, create, update, or delete income and expense operations.
+
+**Parameters:** `action`; `operation_id` (`get`, `update`, `delete`); `project_id`, `account_id`, `contact_id`, `operation_type` (`income` or `expense`), `limit`, `offset` (`list` filters and paging); for `create`: `project_id`, `account_id` (an account of that project), `category_id`, `amount` (above 0), `operation_date` (`YYYY-MM-DD`) are required, and `income` (false books an expense; omitted means income), `contact_id`, `description` are optional; `fields` (`update`, allowed keys `amount`, `operation_date`, `description`, `category_id`, `income`, `contact_id`; an operation cannot be moved to another account).
+
+**Returns:** `list` `{"operations": [...], "pagination": {...}}`; `get` and `create` one operation (`is_income`, `is_approved`, `amount`, `currency`, `operation_date`, `category`, `account`, `author`); `update` `{"applied": [...], "not_applied": [...], "operation": {...}}`; `delete` `{"deleted": true, "operation_id": N}`.
+
+**Notes:**
+- **Redmine's REST API cannot list operation categories.** `create` needs a `category_id` you already know: read it from an existing operation's `category.id`, or from Redmine's Finance settings. An unknown category is a validation error, not a silent success.
+- An operation linked to an invoice payment accepts only an approval change; `update` reports the other keys under `not_applied`.
+- `operation_date` is stored in the user's time zone and returned in UTC, so an update can read back a day off; `update` lists such a key under `unverified` instead of `not_applied`.
+- Writes can send a notification mail when the Finance event `finance_account_updated` is enabled in Redmine's settings.
 
 ## Meta
 
@@ -3550,9 +3804,13 @@ Return the MCP server's version, enabled-feature flags, and the identity of the 
 **Returns:**
 - `server_version` (string): the deployed package version (from `importlib.metadata`). The literal `"0.0.0+unknown"` when the package metadata is unavailable (rare; source-tree runs without an editable install).
 - `read_only_mode` (boolean): whether `REDMINE_MCP_READ_ONLY` is enabled. When `True`, all write tools refuse with the standard read-only error.
+- `delete_disabled` (boolean): whether `REDMINE_MCP_DISABLE_DELETE` is enabled. When `True`, deletes refuse with `code: "DELETE_DISABLED"` (see [No-Delete Mode](#no-delete-mode)).
 - `auth_mode` (string): `"oauth"` or `"legacy"`.
-- `current_user` (dict or null): `{id, login, name}` for the authenticated Redmine user behind the configured API key. `null` when the server cannot reach Redmine (check `/health` for connectivity status). Use this to confirm who `assigned_to_id="me"` resolves to, which matters when a shared or robot API key is in use.
-- `plugin_flags` (dict): which plugin-gated tool families are enabled. Keys: `agile`, `checklists`, `products`, `crm`, `deals`, `dmsf`, `helpdesk`, `helpdesk_tickets`, `tags`, plus one per family registered by an [extension](extensions.md). `True` means the family's tools are listed and routable and will reach the underlying plugin endpoints (for `tags`, that `get_redmine_issue` returns a `tags` array); `False` means they are hidden from `tools/list` (calling them by name returns "Unknown tool"), except for `agile` and `tags`, which only add fields to core tools and are never hidden (for `tags`, the field is simply omitted).
+- `current_user` (dict or null): `{id, login, name}` for the Redmine user this call runs as: the configured account in `legacy` mode, the caller in the per-user modes. `null` when the server cannot reach Redmine (check `/health` for connectivity status). Use this to confirm who `assigned_to_id="me"` resolves to, which matters when a shared or robot API key is in use.
+- `plugin_flags` (dict): which plugin-gated tool families are enabled. Keys: `agile`, `checklists`, `products`, `orders`, `crm`, `deals`, `dmsf`, `helpdesk`, `helpdesk_tickets`, `tags`, plus one per family registered by an [extension](extensions.md). `True` means the family's tools are listed and routable and will reach the underlying plugin endpoints (for `tags`, that `get_redmine_issue` returns a `tags` array); `False` means they are hidden from `tools/list` (calling them by name returns "Unknown tool"), except for `agile` and `tags`, which only add fields to core tools and are never hidden (for `tags`, the field is simply omitted).
+- `text_formatting` (string): the markup Redmine renders notes, descriptions, wiki pages and news with: `textile`, `markdown`, `common_mark`, `none`, or `unknown` when it could not be determined. With `unknown`, write plain text. The text-writing tools' descriptions carry the matching syntax rules.
+- `text_formatting_source` (string): `env` (set by `REDMINE_TEXT_FORMATTING`), `detected` (read once from an issue page), or `unknown`.
+- `scope_hint` (string, present only when it applies): in the `oauth` and `oauth-proxy` modes, when the token holds only Redmine's default scopes (`view_project`, `search_project`, `view_members`). A client that requests no scopes gets exactly those and sees only a few tools; the hint says to configure the client to request the scopes in `scopes_supported` and sign in again. The same sentence is added to the `hint` of an `INSUFFICIENT_SCOPE` error.
 
 The response intentionally excludes credentials, internal hostnames, file-system paths, and any other operator config that a caller doesn't need to know to choose its call shape. Only flags that change *call shape* are surfaced.
 
@@ -3570,7 +3828,9 @@ The response intentionally excludes credentials, internal hostnames, file-system
         "crm": false,
         "dmsf": true,
         "tags": false
-    }
+    },
+    "text_formatting": "markdown",
+    "text_formatting_source": "detected"
 }
 ```
 
@@ -3578,4 +3838,4 @@ The response intentionally excludes credentials, internal hostnames, file-system
 - Before re-probing a recently-shipped fix to confirm the deployment has caught up.
 - Before relying on a plugin-gated tool (`manage_contact`, `manage_product`, `manage_document`, `get_checklist`, etc.) — `plugin_flags` tells you whether the call will succeed or return "feature disabled".
 - Before adapting to `auth_mode` if your caller has different code paths for OAuth vs legacy.
-- When `list_redmine_issues(assigned_to_id="me")` returns unexpectedly empty results: `current_user` shows the identity behind the configured API key, which may be a shared or robot account rather than the human operator.
+- When `list_redmine_issues(assigned_to_id="me")` returns unexpectedly empty results: `current_user` shows the identity the call runs as, which in `legacy` mode may be a shared or robot account rather than the human operator.

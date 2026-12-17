@@ -19,6 +19,7 @@
   </developer>
   <provides>
     <binary>redmine-mcp-server</binary>
+    <binary>mcp-server-redmine</binary>
   </provides>
   <releases>
     <release version="2.26.1" date="2026-12-14"/>
